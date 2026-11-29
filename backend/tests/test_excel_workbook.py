@@ -1,12 +1,14 @@
 """The ERP workbook is indexed sheet by sheet and calculated from its rows."""
 
 import inspect
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import pytest
+import structlog
 from openpyxl import Workbook
 
 from app.documents.excel_analysis import analyse_book, analyse_workbook
@@ -100,6 +102,69 @@ def test_completed_sales_exclude_returned_and_cancelled(workbook_bytes: bytes) -
     assert result.sheets == ["Sales"]
     assert result.metrics["sum"] == pytest.approx(expected)
     assert any("Returned" in item and "Cancelled" in item for item in result.assumptions)
+
+
+def test_branch_sales_use_every_row_not_the_retrieved_subset(workbook_bytes: bytes) -> None:
+    question = (
+        "Calculate total completed sales revenue for each branch from January to November 2026. "
+        "Show transaction count, quantity sold, average transaction value, gross profit "
+        "and gross profit margin."
+    )
+    chunks, _report = ingest_excel(FIXTURE.name, workbook_bytes)
+    retrieved_ids: list[str] = []
+    for index in select_excel_chunks(question, chunks):
+        retrieved_ids.extend(re.findall(r"Sales_ID: (\S+)", chunks[index]))
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    sales = book.frame("Sales")
+    assert sales is not None
+    assert 0 < len(retrieved_ids) < len(sales)
+
+    with structlog.testing.capture_logs() as captured:
+        result = analyse_book(book, question)
+
+    assert result.unavailable is False
+    assert result.sheets == ["Sales"]
+    assert result.metrics["rows_read"] == len(sales)
+    assert any(
+        entry.get("rows_read") == len(sales) and entry.get("source") == "stored_workbook"
+        for entry in captured
+    )
+    assert "complete filtered worksheet" in result.text
+
+    kept = sales[~sales["Transaction_Status"].isin(["Returned", "Cancelled"])].copy()
+    parsed = pd.to_datetime(kept["Sale_Date"], errors="coerce")
+    kept = kept.loc[(parsed >= "2026-01-01") & (parsed < "2026-12-01")].copy()
+    assert result.metrics["rows_kept"] == len(kept)
+    assert result.metrics["rows_excluded"] == len(sales) - len(kept)
+
+    spellings: dict[str, dict[str, int]] = {}
+    for value in kept["Branch"].tolist():
+        text = str(value).strip()
+        spellings.setdefault(text.casefold(), {})
+        spellings[text.casefold()][text] = spellings[text.casefold()].get(text, 0) + 1
+    chosen = {
+        key: sorted(options, key=lambda item: (-options[item], item))[0]
+        for key, options in spellings.items()
+    }
+    kept["Branch"] = [chosen[str(value).strip().casefold()] for value in kept["Branch"]]
+    assert any("riyadh" in item for item in result.issues)
+
+    for branch, part in kept.groupby("Branch"):
+        row = next(item for item in result.rows if item.get("Branch") == branch)
+        revenue = pd.to_numeric(part["Net_Revenue_SAR"], errors="coerce")
+        profit = pd.to_numeric(part["Gross_Profit_SAR"], errors="coerce")
+        quantity = pd.to_numeric(part["Quantity"], errors="coerce")
+        assert row["transaction_count"] == len(part)
+        assert row["quantity_sold"] == pytest.approx(float(quantity.sum()))
+        assert row["revenue"] == pytest.approx(float(revenue.sum()))
+        assert row["average_transaction_value"] == pytest.approx(float(revenue.mean()))
+        assert row["gross_profit"] == pytest.approx(float(profit.sum()))
+        assert row["gross_profit_margin"] == pytest.approx(float(profit.sum() / revenue.sum()))
+
+    subset = sales[sales["Sales_ID"].astype(str).isin(retrieved_ids)]
+    subset_revenue = float(pd.to_numeric(subset["Net_Revenue_SAR"], errors="coerce").sum())
+    full_revenue = float(sum(float(row["revenue"]) for row in result.rows))
+    assert subset_revenue != pytest.approx(full_revenue)
 
 
 def test_sales_are_compared_with_targets_by_branch_and_month(workbook_bytes: bytes) -> None:

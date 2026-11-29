@@ -1,6 +1,7 @@
 """Run checked filters, joins, and aggregations on workbook rows.
 
 The model may explain these results. It does not calculate them.
+Numerical work reads the stored workbook. Retrieved text chunks are not the rows.
 """
 
 from __future__ import annotations
@@ -11,8 +12,11 @@ from datetime import date, datetime
 from typing import Any
 
 import pandas as pd  # type: ignore[import-untyped]
+import structlog
 
 from app.documents.excel_book import WorkbookData, read_workbook
+
+log = structlog.get_logger(__name__)
 
 _STOP = {
     "about",
@@ -74,6 +78,26 @@ def analyse_workbook(
 
 
 def analyse_book(
+    book: WorkbookData,
+    question: str,
+    prior: list[dict[str, str]] | None = None,
+) -> AnalysisResult:
+    result = _decide_analysis(book, question, prior)
+    log.info(
+        "excel_analysis",
+        workbook=book.filename,
+        source="stored_workbook",
+        calculation_input="complete_worksheet",
+        sheets=result.sheets,
+        rows_read=result.metrics.get("rows_read"),
+        rows_kept=result.metrics.get("rows_kept"),
+        rows_excluded=result.metrics.get("rows_excluded"),
+        unavailable=result.unavailable,
+    )
+    return result
+
+
+def _decide_analysis(
     book: WorkbookData,
     question: str,
     prior: list[dict[str, str]] | None = None,
@@ -184,15 +208,37 @@ def _aggregate(
     located, location_note = _location_filter(frame, context)
     if location_note:
         assumptions.append(location_note)
+    filtered, applied = _apply_rules(located, sheet_name, rules, context, assumptions)
+    if applied:
+        assumptions.extend(applied)
+    else:
+        assumptions.append("No workbook rule matched this question, so every populated row was included.")  # noqa: E501
+    filtered, date_note = _limit_dates(filtered, context)
+    if date_note:
+        assumptions.append(date_note)
+    coverage = _coverage(rows_read=int(len(frame)), rows_kept=int(len(filtered)))
+    groups = _requested_groups(frame, context)
+    if groups:
+        return _grouped(
+            book,
+            sheet_name,
+            filtered,
+            groups,
+            context,
+            assumptions,
+            coverage,
+            relationships,
+        )
     if operation == "count" and any(word in context.lower() for word in ("unit", "on hand", "quantity", "qty")):  # noqa: E501
         operation = "sum"
-    filtered, applied = _apply_rules(located, sheet_name, rules, context, assumptions)
+    if filtered.empty or measure not in filtered.columns:
+        return _unavailable(book, f"{measure} has no numeric values after the filters.")
     numbers = pd.to_numeric(filtered[measure], errors="coerce")
     missing = int(numbers.isna().sum())
     values = numbers.dropna()
     if values.empty:
         return _unavailable(book, f"{measure} has no numeric values after the filters.")
-    metrics: dict[str, float | int | None] = {"rows": int(len(values))}
+    metrics: dict[str, float | int | None] = {"rows": int(len(values)), **coverage}
     if operation == "count":
         metrics["count"] = int(len(values))
     elif operation == "sum":
@@ -204,10 +250,6 @@ def _aggregate(
     elif operation == "max":
         metrics["max"] = float(values.max())
     issues = [f"{missing} blank {measure} values were excluded."] if missing else []
-    if applied:
-        assumptions.extend(applied)
-    else:
-        assumptions.append("No workbook rule matched this question, so every populated row was included.")  # noqa: E501
     columns = [measure]
     return AnalysisResult(
         sheets=[sheet_name],
@@ -442,7 +484,11 @@ def _apply_rules(
         column = _column_named(current, rule.field)
         values = re.findall(r"\b[A-Z][A-Za-z]+\b", rule.note)
         values = [value for value in values if value.lower() not in _STOP and value.lower() not in lowered]  # noqa: E501
-        if column is None or len(values) < 2:
+        if column is None or not values:
+            continue
+        present = {str(value).strip() for value in current[column].tolist() if not _blank(value)}
+        values = [value for value in values if value in present]
+        if not values:
             continue
         asks_for_those_rows = any(value.lower() in lowered for value in values) and "exclud" not in lowered  # noqa: E501
         if asks_for_those_rows:
@@ -450,7 +496,6 @@ def _apply_rules(
         current = current[~current[column].astype(str).isin(values)]
         sentence = f"Excluded {' and '.join(values)} in {column} because the workbook says to."
         applied.append(sentence)
-        assumptions.append(sentence)
     return current, applied
 
 
@@ -794,6 +839,305 @@ def _align_periods(
     return actual, target, [*columns, "Month"]
 
 
+def _grouped(
+    book: WorkbookData,
+    sheet_name: str,
+    filtered: pd.DataFrame,
+    groups: list[str],
+    context: str,
+    assumptions: list[str],
+    coverage: dict[str, int],
+    relationships: list[str],
+) -> AnalysisResult:
+    """Aggregate every remaining row. Group labels are folded only for case and spacing."""
+    if filtered.empty:
+        return _unavailable(book, f"{sheet_name} has no rows left after the filters.")
+    plan = _metric_plan(filtered, context)
+    if not plan:
+        return _unavailable(book, f"{sheet_name} has no numeric column for that breakdown.")
+    working, fold_notes = _fold_labels(filtered, groups)
+    issues = list(fold_notes)
+    for spec in plan:
+        if spec.column is None or spec.column not in working.columns:
+            continue
+        numbers = pd.to_numeric(working[spec.column], errors="coerce")
+        missing = int(numbers.isna().sum())
+        working[spec.column] = numbers
+        if missing and spec.how != "count":
+            issues.append(f"{missing} blank {spec.column} values were excluded from {spec.name}.")
+    revenue_column = next((spec.column for spec in plan if spec.name == "revenue"), None)
+    profit_column = next((spec.column for spec in plan if spec.name == "gross_profit"), None)
+    rows: list[dict[str, Any]] = []
+    grouped = working.groupby(groups, dropna=False, sort=True)
+    for key, part in grouped:
+        if not isinstance(key, tuple):
+            key = (key,)
+        record: dict[str, Any] = {}
+        for name, value in zip(groups, key, strict=True):
+            record[name] = None if _blank(value) else value
+        for spec in plan:
+            record[spec.name] = _metric_value(part, spec, revenue_column, profit_column)
+        rows.append(record)
+    assumptions.append(
+        "Grouped "
+        + ", ".join(groups)
+        + f" after filters. All {coverage['rows_kept']} remaining rows were included."
+    )
+    columns = [*groups, *[spec.name for spec in plan]]
+    metrics: dict[str, float | int | None] = {"rows": len(rows), **coverage}
+    return AnalysisResult(
+        sheets=[sheet_name],
+        columns=columns,
+        method=(
+            f"Filtered {sheet_name}, then grouped the complete remaining worksheet by "
+            + ", ".join(groups)
+            + "."
+        ),
+        assumptions=assumptions,
+        issues=issues,
+        rows=rows[:30],
+        metrics=metrics,
+        unavailable=False,
+        text=_render([sheet_name], columns, assumptions, issues, rows[:30], metrics),
+        relationships=relationships,
+    )
+
+
+@dataclass(frozen=True)
+class _Metric:
+    name: str
+    column: str | None
+    how: str
+
+
+def _metric_plan(frame: pd.DataFrame, context: str) -> list[_Metric]:
+    lowered = context.lower()
+    revenue = _column_by_needles(frame, ("net_revenue", "revenue", "sales_amount", "amount"))
+    profit = _column_by_needles(frame, ("gross_profit", "profit"))
+    quantity = _column_by_needles(frame, ("quantity", "qty", "units"))
+    plan: list[_Metric] = []
+    if any(word in lowered for word in ("count", "how many", "number of")):
+        plan.append(_Metric("transaction_count", None, "count"))
+    if quantity is not None and any(word in lowered for word in ("quantity", "qty", "units")):
+        plan.append(_Metric("quantity_sold", quantity, "sum"))
+    if revenue is not None and any(word in lowered for word in ("revenue", "sales", "turnover")):
+        plan.append(_Metric("revenue", revenue, "sum"))
+    if revenue is not None and any(word in lowered for word in ("average", "mean")):
+        plan.append(_Metric("average_transaction_value", revenue, "mean"))
+    if profit is not None and "profit" in lowered:
+        plan.append(_Metric("gross_profit", profit, "sum"))
+    if revenue is not None and profit is not None and "margin" in lowered:
+        plan.append(_Metric("gross_profit_margin", None, "margin"))
+    if plan:
+        return plan
+    measure = _measure_column(frame, context)
+    if measure is None:
+        return []
+    how = "mean" if "average" in lowered or "mean" in lowered else "sum"
+    return [_Metric(measure, measure, how)]
+
+
+def _metric_value(
+    part: pd.DataFrame,
+    spec: _Metric,
+    revenue_column: str | None,
+    profit_column: str | None,
+) -> float | int | None:
+    if spec.how == "count":
+        return int(len(part))
+    if spec.how == "margin":
+        if revenue_column is None or profit_column is None:
+            return None
+        revenue = pd.to_numeric(part[revenue_column], errors="coerce").sum(min_count=1)
+        profit = pd.to_numeric(part[profit_column], errors="coerce").sum(min_count=1)
+        if revenue is None or pd.isna(revenue) or float(revenue) == 0 or profit is None or pd.isna(profit):  # noqa: E501
+            return None
+        return float(profit) / float(revenue)
+    if spec.column is None or spec.column not in part.columns:
+        return None
+    numbers = pd.to_numeric(part[spec.column], errors="coerce")
+    if spec.how == "mean":
+        return None if numbers.dropna().empty else float(numbers.mean())
+    if numbers.dropna().empty:
+        return None
+    return float(numbers.sum())
+
+
+def _column_by_needles(frame: pd.DataFrame, needles: tuple[str, ...]) -> str | None:
+    best_name = None
+    best_score = 0
+    for name in frame.columns:
+        if _identifier(str(name)):
+            continue
+        label = str(name).lower()
+        score = 0
+        for index, needle in enumerate(needles):
+            if needle in label:
+                score = len(needles) - index
+                break
+        if score <= best_score:
+            continue
+        numbers = pd.to_numeric(frame[name], errors="coerce")
+        if int(numbers.notna().sum()) < 1:
+            continue
+        best_name = str(name)
+        best_score = score
+    return best_name
+
+
+def _requested_groups(frame: pd.DataFrame, context: str) -> list[str]:
+    """Columns named with each, per, or by. Later measure words are not groups."""
+    lowered = context.lower()
+    spans = re.findall(r"\b(?:each|per|by)\b([^.]{0,80})", lowered)
+    if not spans:
+        return []
+    window = " ".join(
+        re.split(r"\b(?:from|show|where|with|calculate)\b", span)[0] for span in spans
+    )
+    found: list[str] = []
+    for name in frame.columns:
+        tokens = [
+            token
+            for token in re.findall(r"[a-z0-9]+", str(name).lower())
+            if len(token) > 2 and token not in {"sale", "sales", "net", "sar", "the"}
+        ]
+        if tokens == ["date"] and not re.search(r"\b(date|day|month)\b", window):
+            continue
+        if any(re.search(rf"\b{re.escape(token)}\b", window) for token in tokens):
+            found.append(str(name))
+    return found[:3]
+
+
+def _fold_labels(frame: pd.DataFrame, columns: list[str]) -> tuple[pd.DataFrame, list[str]]:
+    """Map case and spacing variants to the most common spelling and report the originals."""
+    notes: list[str] = []
+    working = frame.copy()
+    for column in columns:
+        series = working[column]
+        if _mostly_dates(series):
+            continue
+        counts: dict[str, dict[str, int]] = {}
+        for value in series.tolist():
+            if _blank(value):
+                continue
+            text = re.sub(r"\s+", " ", str(value).strip())
+            counts.setdefault(text.casefold(), {})
+            counts[text.casefold()][text] = counts[text.casefold()].get(text, 0) + 1
+        mapping: dict[str, str] = {}
+        for spellings in counts.values():
+            if len(spellings) < 2:
+                continue
+            canonical = sorted(spellings, key=lambda item: (-spellings[item], item))[0]
+            shown = " and ".join(repr(item) for item in sorted(spellings))
+            notes.append(
+                f"{column} uses {shown}; grouped under {canonical!r} "
+                "because they differ only by case or spacing."
+            )
+            mapping.update({spelling: canonical for spelling in spellings})
+        if mapping:
+            working[column] = series.map(
+                lambda value, column_map=mapping: (
+                    value if _blank(value) else column_map.get(re.sub(r"\s+", " ", str(value).strip()), value)  # noqa: E501
+                )
+            )
+    return working, notes
+
+
+_MONTHS = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+
+
+def _limit_dates(frame: pd.DataFrame, context: str) -> tuple[pd.DataFrame, str | None]:
+    window = _date_window(context)
+    if window is None:
+        return frame, None
+    column = _date_column(frame)
+    if column is None:
+        return frame, "A date range was requested, but this worksheet has no date column, so no date filter was applied."  # noqa: E501
+    start, end = window
+    parsed = pd.to_datetime(frame[column], errors="coerce")
+    if int(parsed.isna().sum()):
+        parsed = parsed.fillna(pd.to_datetime(frame[column], errors="coerce", dayfirst=True))
+    mask = parsed.notna() & (parsed >= start) & (parsed < end)
+    excluded = int((~mask).sum())
+    last_day = (end - pd.Timedelta(days=1)).date().isoformat()
+    if excluded:
+        note = (
+            f"Limited {column} to {start.date().isoformat()} through {last_day}. "
+            f"{excluded} rows were outside that range or had no readable date."
+        )
+    else:
+        note = (
+            f"Limited {column} to {start.date().isoformat()} through {last_day}. "
+            "Every readable date was inside that range."
+        )
+    return frame.loc[mask].copy(), note
+
+
+def _date_window(context: str) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    names = "|".join(_MONTHS)
+    text = context.lower()
+    ranged = re.search(
+        rf"\b({names})\s+(20\d{{2}})\s+(?:to|through|until|and|-)\s+({names})\s+(20\d{{2}})\b",
+        text,
+    )
+    if ranged:
+        return _month_span(ranged.group(1), int(ranged.group(2)), ranged.group(3), int(ranged.group(4)))  # noqa: E501
+    shared_year = re.search(
+        rf"\b({names})\s+(?:to|through|until|and|-)\s+({names})\s+(20\d{{2}})\b",
+        text,
+    )
+    if shared_year:
+        year = int(shared_year.group(3))
+        return _month_span(shared_year.group(1), year, shared_year.group(2), year)
+    return None
+
+
+def _month_span(
+    start_name: str,
+    start_year: int,
+    end_name: str,
+    end_year: int,
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    start = pd.Timestamp(year=start_year, month=_MONTHS[start_name], day=1)
+    end_month = _MONTHS[end_name]
+    if end_month == 12:
+        end = pd.Timestamp(year=end_year + 1, month=1, day=1)
+    else:
+        end = pd.Timestamp(year=end_year, month=end_month + 1, day=1)
+    return start, end
+
+
+def _date_column(frame: pd.DataFrame) -> str | None:
+    for name in frame.columns:
+        if "date" in str(name).lower():
+            return str(name)
+    for name in frame.columns:
+        if _mostly_dates(frame[name]):
+            return str(name)
+    return None
+
+
+def _coverage(*, rows_read: int, rows_kept: int) -> dict[str, int]:
+    return {
+        "rows_read": rows_read,
+        "rows_kept": rows_kept,
+        "rows_excluded": rows_read - rows_kept,
+    }
+
+
 def _records(frame: pd.DataFrame, columns: list[str]) -> list[dict[str, Any]]:
     rows = []
     usable = [column for column in columns if column in frame.columns]
@@ -823,6 +1167,14 @@ def _render(
         "Worksheets used: " + (", ".join(sheets) or "none"),
         "Columns used: " + (", ".join(columns) or "none"),
     ]
+    if "rows_read" in metrics:
+        lines.append(
+            "Dataset: "
+            f"read {metrics['rows_read']} rows from the stored workbook, "
+            f"kept {metrics.get('rows_kept')}, "
+            f"excluded {metrics.get('rows_excluded')}. "
+            "Totals use the complete filtered worksheet, not retrieved excerpts."
+        )
     if metrics:
         lines.append(
             "Results: "

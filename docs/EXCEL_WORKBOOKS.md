@@ -108,11 +108,27 @@ Blank cells stay blank. Missing stock is not turned into zero, so a total can be
 - `frontend/src/api/library.ts` and `frontend/src/pages/DocumentChatPage.tsx` — the index card.
 - `backend/tests/test_excel_workbook.py` — completeness, retrieval, joins, replenishment, completed sales, targets, data quality, missing data, follow-up context, and access control.
 
+## Full-dataset calculations (2026-11-29)
+
+A follow-up question, “Calculate total completed sales revenue for each branch from January to November 2026”, was answered as if only 23 Sales rows existed (`S00949`–`S00971`). Those 23 rows were a retrieved excerpt. The worksheet has 1,200 Sales rows.
+
+The workbook file was already re-read for analysis, so pandas was not literally given the 23-row excerpt. The calculation was still the wrong shape: one sum of a single column, with no branch grouping, no January–November filter, and no row-count metadata. The chat model then treated the retrieved excerpt as the population and said the data was insufficient.
+
+Numerical questions now follow this path:
+
+1. The stored workbook is opened after the document permission check. The document id is written on the `excel_analysis_source` log.
+2. Business rules are read from the workbook, then filters run before any total. Completed-sales rules drop Returned and Cancelled. A named month range limits the date column.
+3. When the question groups by a column (`each branch`, `by month`), every remaining row is grouped. Case and spacing variants such as `riyadh` and `Riyadh` are folded to the most common spelling, and both original spellings are reported.
+4. Requested measures are calculated on that full filtered frame: transaction count, quantity, revenue, average transaction value, gross profit, and gross profit margin. Blank measures stay blank.
+5. The result tells the chat model how many rows were read, kept, and excluded. Retrieved chunks stay in the prompt only as examples. bge-m3, the Ollama chat model, and the 8-row chunk size are unchanged.
+
+The `excel_analysis` log records `source=stored_workbook`, `calculation_input=complete_worksheet`, `rows_read`, `rows_kept`, and `rows_excluded`.
+
 ## Remaining limits
 
 - Merged cells are read from the top-left cell. Neighbors are empty.
 - A formula with no cached value is empty because the reader uses `data_only=True`.
-- The analytical planner matches the question to filters, joins, and aggregations. A phrasing that matches none of those falls back to the retrieved rows plus the chat model.
-- Rendered result tables are capped (30 source rows kept, a short table shown to the model).
+- The analytical planner matches the question to filters, joins, and aggregations. A phrasing that matches none of those falls back to the retrieved rows plus the chat model. A matched total, count, or group-by still runs on the full filtered worksheet.
+- Rendered result tables are capped at 30 groups or sample rows. The totals themselves are computed on every filtered row before that cap.
 - Follow-up context is attached when the question refers to an earlier branch, warehouse, product, or “there”.
 - Workbooks uploaded before 2026-11-29 keep the old markdown chunks until they are uploaded again.

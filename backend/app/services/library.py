@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import structlog
+
 from app.ai.gateway import LLMCallError, complete
 from app.authz.client import OpenFGAClient
 from app.authz.demo import DOCUMENT_RELATIONS, InvalidGrant, member_subject
@@ -41,6 +43,8 @@ from app.schemas.library import (
 )
 from app.services.access import create_permission, delete_permission, update_permission
 from app.services.chat_context import append_prior
+
+log = structlog.get_logger(__name__)
 
 _MAX_BYTES = 20 * 1024 * 1024
 _FULL_TEXT_CHARS = 12000
@@ -370,8 +374,10 @@ def _messages(
     )
     if findings:
         system += (
-            "\n\nThe analytical engine calculated these figures from the stored rows. "
-            "Explain them, name the worksheets and columns, and do not replace them with estimates.\n"  # noqa: E501
+            "\n\nThe analytical engine calculated these figures from every row of the stored workbook. "  # noqa: E501
+            "Retrieved excerpts are examples for context. "
+            "Do not limit a total, count, average, or group total to the rows in the excerpts. "
+            "Explain the figures and name the worksheets, columns, filters, rows read, and rows excluded.\n"  # noqa: E501
             f"{findings}"
         )
     image = _image_part(document)
@@ -577,9 +583,25 @@ def _excel_findings(
     if not path.is_file():
         return ""
     try:
-        return analyse_workbook(document.filename, path.read_bytes(), question, prior).text
-    except Exception:
+        result = analyse_workbook(document.filename, path.read_bytes(), question, prior)
+    except Exception as exc:
+        log.warning(
+            "excel_analysis_failed",
+            document_id=str(document.id),
+            error_type=type(exc).__name__,
+        )
         return ""
+    log.info(
+        "excel_analysis_source",
+        document_id=str(document.id),
+        workbook=document.filename,
+        source="stored_workbook",
+        vector_rows_used_for_calculation=False,
+        rows_read=result.metrics.get("rows_read"),
+        rows_kept=result.metrics.get("rows_kept"),
+        rows_excluded=result.metrics.get("rows_excluded"),
+    )
+    return result.text
 
 
 def _write_excel_report(
