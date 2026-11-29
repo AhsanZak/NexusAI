@@ -19,6 +19,12 @@ def chunk_text(text: str, size: int = 900, table_limit: int = 4000) -> list[str]
     chunks: list[str] = []
     current = ""
     for paragraph in paragraphs:
+        if paragraph.startswith("[[excel]]"):
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(paragraph)
+            continue
         if _is_table_block(paragraph):
             if current:
                 chunks.append(current)

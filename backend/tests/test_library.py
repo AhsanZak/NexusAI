@@ -45,8 +45,8 @@ def test_word_and_excel_keep_paragraphs_and_rows() -> None:
     excel_buffer = io.BytesIO()
     workbook.save(excel_buffer)
     excel = extract_upload("sales.xlsx", excel_buffer.getvalue())
-    assert "## Sales" in excel.text
-    assert "| North | 42 |" in excel.text
+    assert "Worksheet: Sales" in excel.text
+    assert "Revenue: 42" in excel.text
 
 
 def test_a_table_stays_together_when_prose_is_split() -> None:

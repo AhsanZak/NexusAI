@@ -32,6 +32,7 @@ class EmptyDocument(Exception):
 class ExtractedDocument:
     text: str
     extractor: str
+    report: dict[str, object] | None = None
 
 
 _TEXT = {".txt", ".md", ".csv"}
@@ -51,8 +52,8 @@ def extract_upload(filename: str, data: bytes) -> ExtractedDocument:
         extracted = _extract_pdf(data)
     elif suffix == ".docx":
         extracted = _extract_docx(data)
-    elif suffix == ".xlsx":
-        extracted = _extract_xlsx(data)
+    elif suffix in {".xlsx", ".xls"}:
+        extracted = _extract_xlsx(filename, data)
     elif suffix in _IMAGES:
         extracted = _extract_image(filename, data)
     else:
@@ -242,20 +243,11 @@ def _docx_tables(data: bytes) -> list[str]:
     return tables
 
 
-def _extract_xlsx(data: bytes) -> ExtractedDocument:
-    from openpyxl import load_workbook  # type: ignore[import-untyped]
+def _extract_xlsx(filename: str, data: bytes) -> ExtractedDocument:
+    from app.documents.excel_book import ingest_excel
 
-    workbook = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
-    parts: list[str] = []
     try:
-        for sheet in workbook.worksheets:
-            rows = [
-                ["" if cell is None else cell for cell in row]
-                for row in sheet.iter_rows(values_only=True)
-            ]
-            rendered = markdown_table(rows)
-            if rendered:
-                parts.append(f"## {sheet.title}\n{rendered}")
-    finally:
-        workbook.close()
-    return ExtractedDocument("\n\n".join(parts), "openpyxl")
+        chunks, report = ingest_excel(filename, data)
+    except Exception as exc:
+        raise UnsupportedFile("This spreadsheet could not be opened.") from exc
+    return ExtractedDocument("\n\n".join(chunks), "excel", report)

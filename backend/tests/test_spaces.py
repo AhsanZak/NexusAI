@@ -9,6 +9,7 @@ from app.knowledge import UnknownSpace, WrongSpaceFile, infer_space, require_fil
 def test_a_file_name_picks_its_space() -> None:
     assert infer_space("notes.pdf") == "pdf"
     assert infer_space("sales.xlsx") == "excel"
+    assert infer_space("legacy.xls") == "excel"
     assert infer_space("rows.csv") == "excel"
     assert infer_space("chart.png") == "image"
     assert infer_space("clip.mp4") == "video"

@@ -1,5 +1,30 @@
 import { authHeaders } from "../auth/session";
 
+export interface ExcelSheetReport {
+  name: string;
+  state: string;
+  empty: boolean;
+  rows: number;
+  columns: number;
+  column_names: string[];
+  chunks: number;
+  error: string | null;
+}
+
+export interface ExcelIngestion {
+  discovered: number;
+  processed: number;
+  embedded: number;
+  stored: number;
+  failed_count: number;
+  failed: { sheet: string; error: string }[];
+  empty: string[];
+  hidden: string[];
+  searchable: string[];
+  complete: boolean;
+  sheets: ExcelSheetReport[];
+}
+
 export interface LibraryDocument {
   id: string;
   filename: string;
@@ -13,6 +38,7 @@ export interface LibraryDocument {
   shared: boolean;
   excerpt: string;
   created_at: string;
+  ingestion?: ExcelIngestion | null;
 }
 
 export interface LibraryExcerpt {

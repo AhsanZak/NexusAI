@@ -200,6 +200,29 @@ export function DocumentChatPage() {
           </List.Item>
         )}
       />
+      {selected?.ingestion ? (
+        <Card title={`Index for ${selected.filename}`} size="small" style={{ marginTop: 16 }}>
+          <Typography.Paragraph>
+            {selected.ingestion.processed} of {selected.ingestion.discovered} worksheets processed,{" "}
+            {selected.ingestion.stored} chunks stored, {selected.ingestion.embedded} embedded.{" "}
+            {selected.ingestion.complete ? "Every populated worksheet is searchable." : "Indexing is incomplete."}
+          </Typography.Paragraph>
+          <List
+            size="small"
+            dataSource={selected.ingestion.sheets}
+            renderItem={(sheet) => (
+              <List.Item>
+                <Typography.Text>
+                  {sheet.name}
+                  {sheet.state !== "visible" ? " (hidden)" : ""}
+                  {sheet.empty ? " · empty" : ` · ${sheet.rows} rows · ${sheet.chunks} chunks`}
+                  {sheet.error ? ` · failed: ${sheet.error}` : ""}
+                </Typography.Text>
+              </List.Item>
+            )}
+          />
+        </Card>
+      ) : null}
       {selected ? (
         <Card title={`Ask about ${selected.filename}`} style={{ marginTop: 16 }}>
           <div className="chat-layout">

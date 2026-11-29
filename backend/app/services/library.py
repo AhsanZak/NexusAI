@@ -1,6 +1,7 @@
 """Save an upload, retrieve its chunks, and chat through the Ollama GPU server."""
 
 import base64
+import json
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -10,6 +11,8 @@ from app.ai.gateway import LLMCallError, complete
 from app.authz.client import OpenFGAClient
 from app.authz.demo import DOCUMENT_RELATIONS, InvalidGrant, member_subject
 from app.core.config import Settings, get_settings
+from app.documents.excel_analysis import analyse_workbook
+from app.documents.excel_book import select_excel_chunks
 from app.documents.extract import ExtractedDocument, extract_upload
 from app.documents.ollama_embed import EmbeddingError, embed_texts
 from app.documents.vectors import chunk_text, rank_by_vector, rank_chunks
@@ -29,7 +32,13 @@ from app.repositories.uploads import (
     replace_chunks,
 )
 from app.repositories.users import get_by_id
-from app.schemas.library import DocumentAccess, LibraryAskResponse, LibraryDocument, LibraryExcerpt
+from app.schemas.library import (
+    DocumentAccess,
+    ExcelIngestion,
+    LibraryAskResponse,
+    LibraryDocument,
+    LibraryExcerpt,
+)
 from app.services.access import create_permission, delete_permission, update_permission
 from app.services.chat_context import append_prior
 
@@ -115,6 +124,7 @@ async def save_upload(
             for index, (content, vector) in enumerate(zip(pieces, vectors, strict=True))
         ],
     )
+    _write_excel_report(storage_name, extracted.report, embedded=len(vectors), stored=len(pieces))
     await create_permission(
         client,
         "member",
@@ -255,7 +265,9 @@ async def delete_upload(user: User, document_id: uuid.UUID, client: OpenFGAClien
             await insert_grant(grant.subject, grant.user_id, grant.relation, grant.object_id)
         raise
     if storage_name:
-        (_upload_dir() / Path(storage_name).name).unlink(missing_ok=True)
+        folder = _upload_dir()
+        (folder / Path(storage_name).name).unlink(missing_ok=True)
+        (folder / f"{Path(storage_name).name}.excel.json").unlink(missing_ok=True)
 
 
 async def ensure_can_view(user: User, document_id: uuid.UUID) -> None:
@@ -290,9 +302,20 @@ async def ask_document(
     chat = (chat_settings or retrieval).model_copy(update={"llm_timeout_seconds": 180})
     if intent.needs_documents:
         stored = await _current_chunks(document, retrieval)
-        ranked = await _rank(question, document, stored, retrieval)
-        excerpts = _excerpts_for(document, stored, ranked)
-        prepared = append_prior(_messages(document, excerpts, question), prior or [])
+        excel = _is_excel(document.filename)
+        if excel and any(chunk.content.startswith("[[excel]]") for chunk in stored):
+            ranked = select_excel_chunks(
+                question,
+                [chunk.content for chunk in stored],
+                prior,
+            )
+        else:
+            ranked = await _rank(question, document, stored, retrieval)
+        excerpts = _excerpts_for(document, stored, ranked, excel=excel)
+        prepared = append_prior(
+            _messages(document, excerpts, question, _excel_findings(document, question, prior)),
+            prior or [],
+        )
     else:
         excerpts = []
         prepared = append_prior(
@@ -332,6 +355,7 @@ def _messages(
     document: UploadedDocument,
     excerpts: list[LibraryExcerpt],
     question: str,
+    findings: str = "",
 ) -> list[dict[str, Any]]:
     body = "\n\n".join(f"Excerpt {item.chunk_index + 1}:\n{item.content}" for item in excerpts)
     system = (
@@ -340,9 +364,16 @@ def _messages(
         "When an image is attached, use it to correct text the excerpts missed. "
         "If several rows match, include each row. "
         "If the document does not contain the answer, say that. "
-        "Do not invent rows, numbers, or names.\n\n"
+        "Do not invent rows, numbers, or names. "
+        "A worksheet listed in the workbook summary is present even when one excerpt omits it.\n\n"
         f"Document: {document.filename}\n\n{body or 'None.'}"
     )
+    if findings:
+        system += (
+            "\n\nThe analytical engine calculated these figures from the stored rows. "
+            "Explain them, name the worksheets and columns, and do not replace them with estimates.\n"  # noqa: E501
+            f"{findings}"
+        )
     image = _image_part(document)
     user: Any = question if image is None else [{"type": "text", "text": question}, image]
     return [
@@ -380,10 +411,11 @@ def _excerpts_for(
     document: UploadedDocument,
     stored: list[DocumentChunk],
     ranked: list[int],
+    excel: bool = False,
 ) -> list[LibraryExcerpt]:
-    """Short files are sent whole. Longer files send the bge-m3 matches, best first."""
+    """Short files are sent whole. Longer files send the closest matching chunks."""
     full = document.extracted_text.strip()
-    if full and len(full) <= _FULL_TEXT_CHARS:
+    if not excel and full and len(full) <= _FULL_TEXT_CHARS:
         return [LibraryExcerpt(chunk_index=0, content=full)]
     by_index = {chunk.chunk_index: chunk for chunk in stored}
     return [
@@ -506,6 +538,7 @@ def _library_document(
         shared=shared,
         excerpt=excerpt,
         created_at=document.created_at,
+        ingestion=_read_excel_report(document.storage_name),
     )
 
 
@@ -527,6 +560,58 @@ def _image_part(document: UploadedDocument) -> dict[str, Any] | None:
         return None
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:{media};base64,{encoded}"}}
+
+
+def _is_excel(filename: str) -> bool:
+    return Path(filename).suffix.lower() in {".xlsx", ".xls"}
+
+
+def _excel_findings(
+    document: UploadedDocument,
+    question: str,
+    prior: list[dict[str, str]] | None,
+) -> str:
+    if not _is_excel(document.filename):
+        return ""
+    path = _upload_dir() / Path(document.storage_name).name
+    if not path.is_file():
+        return ""
+    try:
+        return analyse_workbook(document.filename, path.read_bytes(), question, prior).text
+    except Exception:
+        return ""
+
+
+def _write_excel_report(
+    storage_name: str,
+    report: dict[str, object] | None,
+    embedded: int,
+    stored: int,
+) -> None:
+    if not isinstance(report, dict):
+        return
+    body = dict(report)
+    body["embedded"] = embedded
+    body["stored"] = stored
+    if embedded != stored:
+        body["complete"] = False
+    (_upload_dir() / f"{Path(storage_name).name}.excel.json").write_text(
+        json.dumps(body),
+        encoding="utf-8",
+    )
+
+
+def _read_excel_report(storage_name: str) -> ExcelIngestion | None:
+    path = _upload_dir() / f"{Path(storage_name).name}.excel.json"
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return None
+        return ExcelIngestion.model_validate(loaded)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
 
 
 def _upload_dir() -> Path:

@@ -30,7 +30,7 @@ SPACES: tuple[KnowledgeSpace, ...] = (
         "Excel",
         "Summarize a spreadsheet and ask about its rows.",
         "Summarize this sheet.",
-        (".xlsx", ".csv"),
+        (".xlsx", ".xls", ".csv"),
     ),
     KnowledgeSpace(
         "image",

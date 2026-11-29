@@ -6,6 +6,31 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 
+class ExcelSheetReport(BaseModel):
+    name: str
+    state: str
+    empty: bool
+    rows: int
+    columns: int
+    column_names: list[str] = Field(default_factory=list)
+    chunks: int
+    error: str | None = None
+
+
+class ExcelIngestion(BaseModel):
+    discovered: int
+    processed: int
+    embedded: int = 0
+    stored: int = 0
+    failed_count: int = 0
+    failed: list[dict[str, str]] = Field(default_factory=list)
+    empty: list[str] = Field(default_factory=list)
+    hidden: list[str] = Field(default_factory=list)
+    searchable: list[str] = Field(default_factory=list)
+    complete: bool
+    sheets: list[ExcelSheetReport]
+
+
 class LibraryDocument(BaseModel):
     id: UUID
     filename: str
@@ -19,6 +44,7 @@ class LibraryDocument(BaseModel):
     shared: bool
     excerpt: str
     created_at: datetime
+    ingestion: ExcelIngestion | None = None
 
 
 class LibraryAskRequest(BaseModel):
