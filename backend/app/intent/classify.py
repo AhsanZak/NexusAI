@@ -79,6 +79,19 @@ _INTENTS: dict[str, UserIntent] = {
         "The user wants a fact from the documents. Copy the relevant text.",
         True,
     ),
+    "analytics": UserIntent(
+        "analytics",
+        "Structured analytics",
+        "The user wants figures calculated from the complete worksheet. "
+        "Explain those figures. Do not copy excerpt rows or recalculate them.",
+        True,
+    ),
+    "record": UserIntent(
+        "record",
+        "Record lookup",
+        "The user wants original worksheet rows. Quote the original cells in full.",
+        True,
+    ),
     "new_topic": UserIntent(
         "new_topic",
         "New topic",

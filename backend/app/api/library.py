@@ -18,6 +18,10 @@ from app.repositories.chat import add_exchange
 from app.repositories.grants import DuplicateGrantError
 from app.schemas.library import (
     DocumentAccess,
+    ExcelKnowledge,
+    ExcelRelationshipUpdate,
+    ExcelRuleRequest,
+    ExcelRuleStatusRequest,
     LibraryAskRequest,
     LibraryAskResponse,
     LibraryDocument,
@@ -101,6 +105,124 @@ async def upload_library_document(
     if match is None:
         _fail(status.HTTP_500_INTERNAL_SERVER_ERROR, "Upload was not saved", RuntimeError())
     return match
+
+
+@router.get("/library/{document_id}/knowledge", response_model=ExcelKnowledge)
+async def workbook_knowledge(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> ExcelKnowledge:
+    from pathlib import Path
+
+    from app.repositories.excel_knowledge import ensure_knowledge
+    from app.repositories.uploads import get_document
+    from app.services.library import _upload_dir, ensure_can_view
+
+    try:
+        await ensure_can_view(user, document_id)
+    except DocumentNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", exc)
+    except DocumentAccessError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An admin has not granted this account access to that document",
+        ) from exc
+    document = await get_document(document_id)
+    if document is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound())
+    path = _upload_dir() / Path(document.storage_name).name
+    if not path.is_file():
+        _fail(status.HTTP_404_NOT_FOUND, "The workbook file is not stored", FileNotFoundError())
+    space = await ensure_knowledge(document, path.read_bytes())
+    if space is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That file is not an Excel workbook", ValueError())
+    return ExcelKnowledge.model_validate(space)
+
+
+@router.patch(
+    "/library/{document_id}/knowledge/relationships/{relationship_id}",
+    response_model=ExcelKnowledge,
+)
+async def update_workbook_relationship(
+    document_id: uuid.UUID,
+    relationship_id: uuid.UUID,
+    body: ExcelRelationshipUpdate,
+    user: Annotated[User, Depends(current_user)],
+) -> ExcelKnowledge:
+    from app.repositories.excel_knowledge import set_relationship_approval
+    from app.services.library import ensure_can_view
+
+    try:
+        await ensure_can_view(user, document_id)
+    except DocumentNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", exc)
+    except DocumentAccessError as exc:
+        denied = HTTPException(status.HTTP_403_FORBIDDEN, "Access was not granted")
+        raise denied from exc
+    updated = await set_relationship_approval(
+        document_id,
+        relationship_id,
+        body.approved,
+        user.email,
+    )
+    if updated is None:
+        _fail(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "That relationship cannot be approved for analytical use",
+            ValueError(),
+        )
+    return ExcelKnowledge.model_validate(updated)
+
+
+@router.post("/library/{document_id}/knowledge/rules", response_model=ExcelKnowledge)
+async def add_workbook_rule(
+    document_id: uuid.UUID,
+    body: ExcelRuleRequest,
+    user: Annotated[User, Depends(current_user)],
+) -> ExcelKnowledge:
+    from app.repositories.excel_knowledge import add_business_rule
+    from app.services.library import ensure_can_view
+
+    try:
+        await ensure_can_view(user, document_id)
+    except DocumentNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", exc)
+    except DocumentAccessError as exc:
+        denied = HTTPException(status.HTTP_403_FORBIDDEN, "Access was not granted")
+        raise denied from exc
+    updated = await add_business_rule(
+        document_id,
+        body.sheet,
+        body.column_name,
+        body.statement,
+        user.email,
+    )
+    if updated is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That workbook has no knowledge space", ValueError())
+    return ExcelKnowledge.model_validate(updated)
+
+
+@router.patch("/library/{document_id}/knowledge/rules/{rule_id}", response_model=ExcelKnowledge)
+async def update_workbook_rule(
+    document_id: uuid.UUID,
+    rule_id: uuid.UUID,
+    body: ExcelRuleStatusRequest,
+    user: Annotated[User, Depends(current_user)],
+) -> ExcelKnowledge:
+    from app.repositories.excel_knowledge import set_rule_status
+    from app.services.library import ensure_can_view
+
+    try:
+        await ensure_can_view(user, document_id)
+    except DocumentNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", exc)
+    except DocumentAccessError as exc:
+        denied = HTTPException(status.HTTP_403_FORBIDDEN, "Access was not granted")
+        raise denied from exc
+    updated = await set_rule_status(document_id, rule_id, body.status, user.email)
+    if updated is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That business rule was not found", ValueError())
+    return ExcelKnowledge.model_validate(updated)
 
 
 @router.post("/library/{document_id}/ask", response_model=LibraryAskResponse)

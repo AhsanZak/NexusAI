@@ -1,6 +1,7 @@
 """Uploaded document list, chat, and admin sharing."""
 
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -15,6 +16,10 @@ class ExcelSheetReport(BaseModel):
     column_names: list[str] = Field(default_factory=list)
     chunks: int
     error: str | None = None
+    missing_cells: int = 0
+    duplicate_rows: int = 0
+    long_text_columns: list[str] = Field(default_factory=list)
+    duplicate_keys: list[str] = Field(default_factory=list)
 
 
 class ExcelIngestion(BaseModel):
@@ -29,6 +34,9 @@ class ExcelIngestion(BaseModel):
     searchable: list[str] = Field(default_factory=list)
     complete: bool
     sheets: list[ExcelSheetReport]
+    relationships: list[str] = Field(default_factory=list)
+    long_text: list[str] = Field(default_factory=list)
+    duplicate_keys: list[str] = Field(default_factory=list)
 
 
 class LibraryDocument(BaseModel):
@@ -68,6 +76,36 @@ class LibraryAskResponse(BaseModel):
     intent: str
     intent_label: str
     excerpts: list[LibraryExcerpt]
+
+
+class ExcelKnowledge(BaseModel):
+    workbook_id: str
+    filename: str
+    version_id: str
+    version_number: int
+    document_id: str
+    file_hash: str
+    status: str
+    changes: dict[str, Any] = Field(default_factory=dict)
+    manifest: dict[str, Any]
+    relationships: list[dict[str, Any]]
+    rules: list[dict[str, Any]]
+    executions: list[dict[str, Any]]
+    updated_at: str
+
+
+class ExcelRelationshipUpdate(BaseModel):
+    approved: bool
+
+
+class ExcelRuleRequest(BaseModel):
+    sheet: str = Field(min_length=1, max_length=200)
+    column_name: str = Field(min_length=1, max_length=200)
+    statement: str = Field(min_length=1, max_length=2000)
+
+
+class ExcelRuleStatusRequest(BaseModel):
+    status: str = Field(pattern="^(confirmed|rejected|proposed)$")
 
 
 class ShareRequest(BaseModel):

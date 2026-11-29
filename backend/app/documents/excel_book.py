@@ -15,6 +15,7 @@ import pandas as pd  # type: ignore[import-untyped]
 
 EXCEL_MARK = "[[excel]]"
 _ROW_GROUP = 8
+_LONG_TEXT = 180
 
 
 @dataclass
@@ -63,6 +64,7 @@ def build_chunks(book: WorkbookData) -> list[str]:
         chunks.append(_sheet_summary(book.filename, sheet))
         if sheet.error is None and not sheet.frame.empty:
             chunks.extend(_row_chunks(book.filename, sheet))
+            chunks.extend(_long_text_chunks(book.filename, sheet))
     return chunks
 
 
@@ -82,6 +84,7 @@ def ingestion_report(book: WorkbookData, chunks: list[str]) -> dict[str, Any]:
             failed.append({"sheet": sheet.name, "error": sheet.error})
         elif rows == 0:
             empty.append(sheet.name)
+        profile = _sheet_facts(sheet.frame) if sheet.error is None and rows else _empty_facts()
         sheets.append(
             {
                 "name": sheet.name,
@@ -92,6 +95,10 @@ def ingestion_report(book: WorkbookData, chunks: list[str]) -> dict[str, Any]:
                 "column_names": [] if sheet.frame is None else [str(name) for name in sheet.frame.columns],  # noqa: E501
                 "chunks": int(per_sheet.get(sheet.name, 0)),
                 "error": sheet.error,
+                "missing_cells": profile["missing_cells"],
+                "duplicate_rows": profile["duplicate_rows"],
+                "long_text_columns": profile["long_text_columns"],
+                "duplicate_keys": profile["duplicate_keys"],
             }
         )
     searchable = [
@@ -112,6 +119,17 @@ def ingestion_report(book: WorkbookData, chunks: list[str]) -> dict[str, Any]:
         "searchable": searchable,
         "complete": not failed and set(non_empty) <= set(searchable),
         "sheets": sheets,
+        "relationships": _relationship_notes(book),
+        "long_text": [
+            f"{item['name']}.{column}"
+            for item in sheets
+            for column in item["long_text_columns"]
+        ],
+        "duplicate_keys": [
+            f"{item['name']}.{column}"
+            for item in sheets
+            for column in item["duplicate_keys"]
+        ],
     }
 
 
@@ -331,6 +349,82 @@ def _row_chunks(filename: str, sheet: SheetFrame) -> list[str]:
         chunks.append("\n".join(lines))
         start += _ROW_GROUP
     return chunks
+
+
+def _long_text_chunks(filename: str, sheet: SheetFrame) -> list[str]:
+    """Keep a long cell whole and tied to its worksheet row."""
+    chunks: list[str] = []
+    for index, row in sheet.frame.iterrows():
+        row_number = int(index) + 2
+        for name, value in row.items():
+            text = _full_text(value)
+            if len(text) < _LONG_TEXT and "\n" not in text:
+                continue
+            chunks.append(
+                "\n".join(
+                    [
+                        EXCEL_MARK,
+                        f"Workbook: {filename}",
+                        f"Worksheet: {sheet.name}",
+                        "Document type: excel-long-text",
+                        f"Row: {row_number}",
+                        f"Column: {name}",
+                        "Original text:",
+                        text,
+                    ]
+                )
+            )
+    return chunks
+
+
+def _empty_facts() -> dict[str, Any]:
+    return {
+        "missing_cells": 0,
+        "duplicate_rows": 0,
+        "long_text_columns": [],
+        "duplicate_keys": [],
+    }
+
+
+def _sheet_facts(frame: pd.DataFrame) -> dict[str, Any]:
+    if frame.empty:
+        return _empty_facts()
+    missing_cells = int(sum(frame[name].map(_missing).sum() for name in frame.columns))
+    long_text = [
+        str(name)
+        for name in frame.columns
+        if any(len(_full_text(value)) >= _LONG_TEXT or "\n" in _full_text(value) for value in frame[name].tolist())  # noqa: E501
+    ]
+    duplicate_keys = []
+    for name in frame.columns:
+        if not _looks_like_key(str(name)):
+            continue
+        values = [_plain(value) for value in frame[name].tolist() if _present(value)]
+        if len(values) != len(set(values)):
+            duplicate_keys.append(str(name))
+    return {
+        "missing_cells": missing_cells,
+        "duplicate_rows": int(frame.duplicated().sum()),
+        "long_text_columns": long_text,
+        "duplicate_keys": duplicate_keys,
+    }
+
+
+def _relationship_notes(book: WorkbookData) -> list[str]:
+    from app.documents.excel_intelligence import discover_links
+
+    return [link.label() for link in discover_links(book)]
+
+
+def _looks_like_key(name: str) -> bool:
+    lowered = name.lower()
+    return lowered == "id" or lowered.endswith("_id") or lowered.endswith(" id")
+
+
+def _full_text(value: Any) -> str:
+    if not _present(value):
+        return ""
+    return str(value).strip()
 
 
 def _record_inline(record: dict[str, Any]) -> list[str]:

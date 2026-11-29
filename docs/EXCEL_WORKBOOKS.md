@@ -93,7 +93,7 @@ Blank cells stay blank. Missing stock is not turned into zero, so a total can be
 - The shared splitter only keeps a block whole when the block starts with `[[excel]]`. PDF and Word text does not.
 - One sentence was added to the document-chat system prompt for every file type: a worksheet listed in the workbook summary is present even when one excerpt omits it. It does not change how PDF or Word files are read.
 - Authentication, OpenFGA, and document grants are the same gate as before.
-- No new database migration. The report is a JSON file next to the upload. Deleting the upload deletes that file too.
+- The ingestion report is still a JSON file next to the upload. Deleting the upload deletes that file. Workbook profiles, validated relationships, business rules, and execution audits are stored in PostgreSQL (`0012_excel_knowledge`) and are rebuilt from the stored file.
 - The sample workbook and its expected answers are not hardcoded in production code. Tests load the fixture and recompute the expected totals independently.
 
 ## Files
@@ -107,6 +107,16 @@ Blank cells stay blank. Missing stock is not turned into zero, so a total can be
 - `backend/app/knowledge/spaces.py` — `.xls` is an Excel-space extension, with `.xlsx` and `.csv`.
 - `frontend/src/api/library.ts` and `frontend/src/pages/DocumentChatPage.tsx` — the index card.
 - `backend/tests/test_excel_workbook.py` — completeness, retrieval, joins, replenishment, completed sales, targets, data quality, missing data, follow-up context, and access control.
+
+## Branch sales and department finance (2026-11-29)
+
+Two live questions still failed after the full-worksheet reader was added.
+
+The sales question said “Exclude Returned and Cancelled.” The filter treated those words as a request to keep the named statuses, so all 1,200 Sales rows stayed. The same question also grouped by the revenue amount, because “revenue” appeared after “each.” That produced 558 groups. The chat model reported 558 as the number of retained transactions and filled in branch totals that were not calculated. The live log for that call is `rows_read=1200`, `rows_kept=1200`, `rows_excluded=0`.
+
+The department question contains “missing.” That word selected the data-quality scan before any join, so HR and Finance were never aggregated. The model then answered from the retrieved excerpts.
+
+A calculation now stays on the structured path. An explicit exclude list is applied, grouping uses only the column named after “each” or “by,” and a headcount-plus-budget question joins the complete people and finance worksheets. Retrieved excerpts are not sent to the model for these questions. If the calculation cannot be reconciled, the engine’s failure text is the answer.
 
 ## Full-dataset calculations (2026-11-29)
 

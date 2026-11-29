@@ -25,6 +25,7 @@ import { AnalyticsPage } from "../pages/AnalyticsPage";
 import { AssistantPage } from "../pages/AssistantPage";
 import { DebugPage } from "../pages/DebugPage";
 import { DocumentChatPage } from "../pages/DocumentChatPage";
+import { ExcelKnowledgePage } from "../pages/ExcelKnowledgePage";
 import { DocumentsPage } from "../pages/DocumentsPage";
 import { MemberHomePage } from "../pages/MemberHomePage";
 import { OverviewPage } from "../pages/OverviewPage";
@@ -119,6 +120,7 @@ export function AppShell() {
             <Route path="/" element={admin ? <OverviewPage /> : <MemberHomePage />} />
             <Route path="/documents" element={<DocumentsPage />} />
             <Route path="/knowledge" element={<KnowledgeDashboard />} />
+            <Route path="/knowledge/:space/workbook/:documentId" element={<ExcelKnowledgePage />} />
             <Route path="/knowledge/:space" element={<DocumentChatPage />} />
             <Route path="/library" element={<Navigate to="/knowledge" replace />} />
             <Route

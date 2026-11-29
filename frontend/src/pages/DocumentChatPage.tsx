@@ -206,6 +206,15 @@ export function DocumentChatPage() {
             {selected.ingestion.processed} of {selected.ingestion.discovered} worksheets processed,{" "}
             {selected.ingestion.stored} chunks stored, {selected.ingestion.embedded} embedded.{" "}
             {selected.ingestion.complete ? "Every populated worksheet is searchable." : "Indexing is incomplete."}
+            {selected.ingestion.long_text?.length
+              ? ` Long text kept in full: ${selected.ingestion.long_text.join(", ")}.`
+              : ""}
+            {selected.ingestion.relationships?.length
+              ? ` Relationships: ${selected.ingestion.relationships.join("; ")}.`
+              : ""}
+            {selected.ingestion.duplicate_keys?.length
+              ? ` Duplicate keys: ${selected.ingestion.duplicate_keys.join(", ")}.`
+              : ""}
           </Typography.Paragraph>
           <List
             size="small"
@@ -215,13 +224,20 @@ export function DocumentChatPage() {
                 <Typography.Text>
                   {sheet.name}
                   {sheet.state !== "visible" ? " (hidden)" : ""}
-                  {sheet.empty ? " · empty" : ` · ${sheet.rows} rows · ${sheet.chunks} chunks`}
+                  {sheet.empty ? " · empty" : ` · ${sheet.rows} rows · ${sheet.columns} columns · ${sheet.chunks} chunks`}
+                  {sheet.missing_cells ? ` · ${sheet.missing_cells} missing` : ""}
+                  {sheet.duplicate_rows ? ` · ${sheet.duplicate_rows} duplicate rows` : ""}
                   {sheet.error ? ` · failed: ${sheet.error}` : ""}
                 </Typography.Text>
               </List.Item>
             )}
           />
         </Card>
+      ) : null}
+      {selected && space === "excel" ? (
+        <Button style={{ marginTop: 16 }}>
+          <Link to={`/knowledge/${space}/workbook/${selected.id}`}>Workbook knowledge</Link>
+        </Button>
       ) : null}
       {selected ? (
         <Card title={`Ask about ${selected.filename}`} style={{ marginTop: 16 }}>
