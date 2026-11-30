@@ -1,17 +1,18 @@
-"""Workbook knowledge is derived from the sheets, not from column position or a shared name."""
+"""Workbook knowledge and the workspace grid come from the stored sheets."""
 
 from pathlib import Path
 
 import pandas as pd
 
 from app.documents.excel_analysis import analyse_book
-from app.documents.excel_book import read_workbook
+from app.documents.excel_book import SheetFrame, WorkbookData, build_chunks, read_workbook
 from app.documents.excel_intelligence import (
     build_manifest,
     compare_manifests,
     dictionary_rules,
     discover_links,
 )
+from app.documents.excel_workspace import describe_workbook, page_rows, validate_workbook
 
 FIXTURE = Path(__file__).parent / "fixtures" / "complex_erp_rag_test_workbook.xlsx"
 
@@ -112,6 +113,44 @@ def test_a_new_or_renamed_worksheet_is_profiled_without_a_hardcoded_answer() -> 
     current = build_manifest(book, b"different-bytes")
     diff = compare_manifests(previous, current)
     assert any("People" in change or "HR" in change for change in diff["changes"])
+
+
+def test_worksheet_pages_keep_every_column_and_the_excel_row() -> None:
+    frame = pd.DataFrame(
+        {
+            "Item_ID": ["A", "A", "B"],
+            "Note": ["alpha", None, "beta"],
+            "Amount": [10, 30, 20],
+            "Far_Column": ["keep", "keep", "keep"],
+        }
+    )
+    book = WorkbookData("grid.xlsx", [SheetFrame("Items", "visible", frame)])
+    first = page_rows(book, "Items", page=1, page_size=2, sort="Amount")
+    assert first["total"] == 3
+    assert len(first["rows"]) == 2
+    assert [column["name"] for column in first["columns"]] == ["Item_ID", "Note", "Amount", "Far_Column"]  # noqa: E501
+    assert first["rows"][0]["excel_row"] == 2
+    assert first["rows"][0]["values"]["Far_Column"] == "keep"
+    full = page_rows(book, "Items", page=1, page_size=20)
+    assert any(row["values"]["Note"] is None for row in full["rows"])
+    found = page_rows(book, "Items", page=1, page_size=20, query="beta")
+    assert found["total"] == 1
+    assert found["rows"][0]["values"]["Item_ID"] == "B"
+    facts = describe_workbook(book)
+    assert any(item["kind"] == "duplicate_identifier" and item["column"] == "Item_ID" for item in facts)  # noqa: E501
+    assert any(item["kind"] == "measure" and item["column"] == "Amount" for item in facts)
+    assert not any(item["sheet"] == "Sales" for item in facts)
+    manifest = build_manifest(book, b"grid")
+    chunks = [
+        {"content": chunk, "embedded": True, "chunk_index": index}
+        for index, chunk in enumerate(build_chunks(book))
+    ]
+    ready = validate_workbook(book, manifest, chunks)
+    assert ready["status"] == "ready"
+    assert ready["columns_in_file"] == ready["columns_in_profile"]
+    incomplete = validate_workbook(book, manifest, [])
+    assert incomplete["status"] == "incomplete"
+    assert "Items" in incomplete["missing_regions"]
 
 
 def test_joining_sales_to_hr_does_not_multiply_rows_on_branch() -> None:

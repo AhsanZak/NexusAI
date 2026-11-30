@@ -53,6 +53,7 @@ class LibraryDocument(BaseModel):
     excerpt: str
     created_at: datetime
     ingestion: ExcelIngestion | None = None
+    intelligence_status: str = "absent"
 
 
 class LibraryAskRequest(BaseModel):
@@ -92,6 +93,17 @@ class ExcelKnowledge(BaseModel):
     rules: list[dict[str, Any]]
     executions: list[dict[str, Any]]
     updated_at: str
+    file_bytes: int = 0
+    uploaded_at: str = ""
+    uploaded_by: str = ""
+    embedding_model: str = ""
+    chunk_count: int = 0
+    embedded_count: int = 0
+    persisted_count: int = 0
+    column_count: int = 0
+    sheet_count: int = 0
+    processing_status: str = "incomplete"
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ExcelRelationshipUpdate(BaseModel):
@@ -106,6 +118,13 @@ class ExcelRuleRequest(BaseModel):
 
 class ExcelRuleStatusRequest(BaseModel):
     status: str = Field(pattern="^(confirmed|rejected|proposed)$")
+
+
+class IntelligenceCorrection(BaseModel):
+    section: str = Field(min_length=1, max_length=200)
+    field: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=2000)
+    human_name: str | None = Field(default=None, max_length=200)
 
 
 class ShareRequest(BaseModel):

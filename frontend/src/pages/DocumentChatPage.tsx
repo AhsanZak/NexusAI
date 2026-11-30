@@ -195,6 +195,11 @@ export function DocumentChatPage() {
                 <Typography.Text type="secondary">
                   {item.owner_name} · {item.extractor} · {item.excerpt}
                 </Typography.Text>
+                {item.intelligence_status ? (
+                  <Typography.Text type="secondary">
+                    Document profile: {item.intelligence_status}. The uploaded file remains the source of truth.
+                  </Typography.Text>
+                ) : null}
               </Space>
             </Space>
           </List.Item>
@@ -236,7 +241,7 @@ export function DocumentChatPage() {
       ) : null}
       {selected && space === "excel" ? (
         <Button style={{ marginTop: 16 }}>
-          <Link to={`/knowledge/${space}/workbook/${selected.id}`}>Workbook knowledge</Link>
+          <Link to={`/knowledge/${space}/workbook/${selected.id}`}>Excel workspace</Link>
         </Button>
       ) : null}
       {selected ? (

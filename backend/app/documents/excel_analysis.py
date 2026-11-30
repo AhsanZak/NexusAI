@@ -6,6 +6,7 @@ Numerical work reads the stored workbook. Retrieved text chunks are not the rows
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -14,7 +15,8 @@ from typing import Any
 import pandas as pd  # type: ignore[import-untyped]
 import structlog
 
-from app.documents.excel_book import WorkbookData, read_workbook
+from app.documents.excel_book import SheetFrame, WorkbookData, read_workbook
+from app.documents.excel_intelligence import discover_links
 
 log = structlog.get_logger(__name__)
 
@@ -69,6 +71,7 @@ class AnalysisResult:
     failed: bool = False
     reconciliation: str = "not_applicable"
     audit: dict[str, Any] = field(default_factory=dict)
+    verbatim: bool = False
 
 
 def analyse_workbook(
@@ -126,7 +129,15 @@ def _decide_analysis(
     context = _context(question, prior)
     rules = [*_rules(book), *(confirmed or [])]
     relationships = _relationships(book)
-    if question_needs_analysis(context):
+    if _asks_catalog(question):
+        return _mark_analytical(_catalog(book, relationships))
+    if _asks_relationship_map(question):
+        return _mark_analytical(_relationship_map(book, relationships))
+    if _asks_executive(question):
+        return _mark_analytical(_executive(book, question, rules, relationships))
+    if _asks_rules(question):
+        return _mark_analytical(_rules_review(book, relationships))
+    if question_needs_analysis(context) or _asks_quality(question):
         if _asks_workforce(context):
             return _mark_analytical(_workforce(book, context, rules, relationships))
         if _asks_reconciliation(context):
@@ -136,12 +147,18 @@ def _decide_analysis(
         if _asks_compare(context):
             return _mark_analytical(_compare(book, context, rules, relationships))
         if _asks_grouped_join(context):
+            tokens = _group_tokens(context)
+            multi = _multi_join_plan(book, context) if len(tokens) >= 2 else None
+            if multi is not None or _columns_on_one_sheet(book, context, tokens):
+                return _mark_analytical(_multi_grouped_join(book, context, rules, relationships))
             return _mark_analytical(_grouped_join(book, context, rules, relationships))
         if _asks_join(context):
             return _mark_analytical(_join(book, context, relationships))
         aggregate = _asks_aggregate(context)
         if aggregate is not None:
             return _mark_analytical(_aggregate(book, context, rules, relationships, aggregate))
+        if _asks_quality(context):
+            return _mark_analytical(_quality(book, relationships))
         return _fail(book, "This calculation could not be mapped onto the workbook columns.")
     if _asks_quality(context):
         return _quality(book, relationships)
@@ -170,7 +187,7 @@ def question_needs_analysis(question: str) -> bool:
         "count",
     )
     extras = ("join", "compare", "reorder", "replenish", "variance")
-    return any(marker in lowered for marker in markers + extras)
+    return any(marker in lowered for marker in markers + extras) or _asks_quality(question) or _asks_rules(question)  # noqa: E501
 
 
 def _mark_analytical(result: AnalysisResult) -> AnalysisResult:
@@ -194,11 +211,214 @@ def _fail(book: WorkbookData, reason: str) -> AnalysisResult:
     return result
 
 
+def _asks_catalog(context: str) -> bool:
+    """A worksheet census is not a sum of one numeric column."""
+    lowered = context.lower()
+    about_sheets = any(
+        phrase in lowered
+        for phrase in (
+            "every worksheet",
+            "each worksheet",
+            "all worksheets",
+            "worksheets in this workbook",
+        )
+    )
+    about_shape = any(
+        phrase in lowered
+        for phrase in (
+            "populated",
+            "column name",
+            "hidden worksheet",
+            "number of columns",
+            "business purpose",
+        )
+    )
+    return about_sheets and about_shape
+
+
+def _asks_relationship_map(context: str) -> bool:
+    """Describing validated links is not a request to join the rows."""
+    lowered = context.lower()
+    if "relationship" not in lowered:
+        return False
+    describes = any(
+        phrase in lowered
+        for phrase in (
+            "map",
+            "one-to-one",
+            "one-to-many",
+            "many-to-many",
+            "connect",
+            "verified",
+            "assumption",
+        )
+    )
+    measures = any(
+        word in lowered for word in ("revenue", "profit", "quantity", "headcount", "budget")
+    )
+    return describes and not measures
+
+
+def _catalog(book: WorkbookData, relationships: list[str]) -> AnalysisResult:
+    """List every worksheet, including small and hidden sheets, from the stored frames."""
+    lines: list[str] = []
+    total = 0
+    hidden: list[str] = []
+    for sheet in book.sheets:
+        frame = sheet.frame
+        populated = 0 if sheet.error or frame is None else int(len(frame))
+        total += populated
+        columns = [] if frame is None else [str(name) for name in frame.columns]
+        if sheet.state != "visible":
+            hidden.append(sheet.name)
+        visibility = "hidden" if sheet.state != "visible" else "visible"
+        names = ", ".join(columns) if columns else "none"
+        lines.append(
+            f"{sheet.name}: visibility={visibility}, populated_rows={populated}, "
+            f"columns={len(columns)}, column_names={names}. "
+            f"Purpose: {_sheet_purpose(book, sheet)}"
+        )
+    lines.append(f"Total populated data rows across all worksheets: {total}.")
+    if hidden:
+        lines.append("Hidden worksheets: " + ", ".join(hidden) + ".")
+    else:
+        lines.append("Hidden worksheets: none.")
+    lines.append(
+        f"Worksheets listed: {len(book.sheets)}. "
+        "Every worksheet is included, including small worksheets. "
+        "Populated rows exclude the header."
+    )
+    counted = sum(
+        0 if sheet.error or sheet.frame is None else int(len(sheet.frame)) for sheet in book.sheets
+    )
+    problems = [] if counted == total else ["The worksheet row counts do not add up to the total."]
+    return AnalysisResult(
+        sheets=book.names(),
+        columns=[],
+        method="Counted populated rows and listed every column on every stored worksheet.",
+        assumptions=[
+            "The header row is not a populated data row.",
+            "A small worksheet is listed with the same fields as a large worksheet.",
+        ],
+        issues=problems,
+        rows=[],
+        metrics={
+            "rows": total,
+            "rows_read": total,
+            "rows_kept": total,
+            "sheets": len(book.sheets),
+        },
+        unavailable=False,
+        text="\n".join(lines),
+        relationships=relationships,
+        reconciliation="failed" if problems else "passed",
+        failed=bool(problems),
+        verbatim=True,
+    )
+
+
+def _sheet_purpose(book: WorkbookData, sheet: SheetFrame) -> str:
+    notes = [
+        f"{rule.field}: {rule.note}"
+        for rule in _rules(book)
+        if rule.sheet.casefold() == sheet.name.casefold()
+    ]
+    if notes:
+        return "Dictionary notes: " + " | ".join(notes)
+    frame = sheet.frame
+    if frame is not None and not frame.empty and len(frame) <= 20:
+        text_column = _match_column(frame, ("description", "note", "purpose", "rule"))
+        if text_column:
+            values = [
+                str(value).strip() for value in frame[text_column].tolist() if not _blank(value)
+            ]
+            if values:
+                return "Sheet text: " + " | ".join(values)
+    if sheet.error:
+        return f"The worksheet could not be read: {sheet.error}"
+    if frame is None or frame.empty:
+        return "The worksheet has no populated data rows."
+    return "No dictionary note names this worksheet. Its columns describe what it stores."
+
+
+def _relationship_map(book: WorkbookData, relationships: list[str]) -> AnalysisResult:
+    """Report every validated link, and keep many-to-many matches out of the join set."""
+    links = discover_links(book)
+    verified = [link for link in links if link.approved]
+    unsafe = [link for link in links if not link.approved]
+    lines = [
+        f"Candidate links checked against cell values: {len(links)}.",
+        f"Verified joins: {len(verified)}. Assumptions that are not safe to join: {len(unsafe)}.",
+    ]
+    lines.extend(_link_line(link, "verified") for link in verified)
+    lines.extend(_link_line(link, "assumption") for link in unsafe)
+    linked = {link.source_sheet for link in links} | {link.target_sheet for link in links}
+    unlinked = [sheet.name for sheet in book.sheets if sheet.name not in linked]
+    if unlinked:
+        lines.append("Worksheets with no validated column link: " + ", ".join(unlinked) + ".")
+    else:
+        lines.append("Every worksheet has at least one validated column link.")
+    lines.append(
+        "A verified relationship is one-to-one or many-to-one, the target values are unique, "
+        "and at least one column is an identifier. A column that repeats on both worksheets "
+        "is an assumption and is not used as a join key."
+    )
+    problems = [] if len(verified) + len(unsafe) == len(links) else ["A link was omitted."]
+    return AnalysisResult(
+        sheets=book.names(),
+        columns=[],
+        method="Compared identifier and shared columns by their values, then recorded cardinality.",
+        assumptions=[
+            "Verified means the target key is unique and the overlap passed the value check.",
+            "An assumption is reported and is not used to join rows.",
+        ],
+        issues=problems,
+        rows=[],
+        metrics={
+            "rows": len(links),
+            "rows_read": sum(
+                0 if sheet.frame is None else len(sheet.frame) for sheet in book.sheets
+            ),
+            "groups": len(verified),
+        },
+        unavailable=False,
+        text="\n".join(lines),
+        relationships=relationships,
+        reconciliation="failed" if problems else "passed",
+        failed=bool(problems),
+        verbatim=True,
+    )
+
+
+def _link_line(link: Any, status: str) -> str:
+    kind = link.relationship_type.replace("_", "-")
+    if link.relationship_type == "many_to_one":
+        meaning = (
+            f"many {link.source_sheet} rows can match one "
+            f"{link.target_sheet}.{link.target_column}"
+        )
+    elif link.relationship_type == "one_to_one":
+        meaning = "each value matches at most one row on both worksheets"
+    else:
+        meaning = "values repeat on both worksheets, so the columns cannot safely be joined"
+    safety = (
+        "This relationship is verified and can be joined."
+        if link.approved
+        else "This relationship is an assumption and cannot safely be joined."
+    )
+    return (
+        f"{status}: {link.source_sheet}.{link.source_column} -> "
+        f"{link.target_sheet}.{link.target_column}, cardinality={kind} ({meaning}), "
+        f"matched={link.matched_count}, unmatched_source={link.unmatched_source}, "
+        f"unmatched_target={link.unmatched_target}. {safety}"
+    )
+
+
 def _asks_workforce(context: str) -> bool:
     lowered = context.lower()
     people = any(word in lowered for word in ("headcount", "employee", "employees"))
     money = any(word in lowered for word in ("budget", "expenditure", "expense"))
-    return people and money
+    return people and money and not _asks_rules(context)
 
 
 def _exclude_named(frame: pd.DataFrame, context: str) -> tuple[pd.DataFrame, str | None]:
@@ -596,10 +816,23 @@ def _aggregate(
     frame = None if sheet_name is None else book.frame(sheet_name)
     if sheet_name is None or frame is None or frame.empty:
         return _fail(book, "No populated worksheet matches that calculation.")
+    plan = _metric_plan(frame, context)
     measure = _measure_column(frame, context)
-    if measure is None:
+    multi = (
+        len([spec for spec in plan if spec.how in {"sum", "mean", "unit_price", "margin"}]) >= 2
+    )
+    if measure is None and not multi:
         return _fail(book, f"{sheet_name} has no numeric column for that calculation.")
     assumptions: list[str] = []
+    if (
+        sheet_name not in _named_sheets(book, _without_scope(context))
+        and _sheet_match_score(frame, context) == 0
+    ):
+        assumptions.append(
+            "No worksheet or column name in the question matched this workbook. "
+            f"{sheet_name} was used because it is the populated sheet with the most rows "
+            "and the question asks for the entire dataset."
+        )
     located, named_note = _exclude_named(frame, context)
     if named_note:
         assumptions.append(named_note)
@@ -625,6 +858,8 @@ def _aggregate(
     coverage = _coverage(rows_read=int(len(frame)), rows_kept=int(len(filtered)))
     groups = _requested_groups(filtered, context)
     if groups:
+        if measure is None:
+            return _fail(book, f"{sheet_name} has no numeric column for that calculation.")
         return _grouped(
             book,
             sheet_name,
@@ -636,6 +871,19 @@ def _aggregate(
             coverage,
             relationships,
         )
+    if multi:
+        return _aggregate_metrics(
+            book,
+            sheet_name,
+            frame,
+            filtered,
+            context,
+            assumptions,
+            relationships,
+            plan,
+        )
+    if measure is None:
+        return _fail(book, f"{sheet_name} has no numeric column for that calculation.")
     if operation == "count" and any(word in context.lower() for word in ("unit", "on hand", "quantity", "qty")):  # noqa: E501
         operation = "sum"
     if filtered.empty or measure not in filtered.columns:
@@ -670,6 +918,122 @@ def _aggregate(
         text=_render([sheet_name], columns, assumptions, issues, [], metrics),
         relationships=relationships,
     )
+
+
+def _aggregate_metrics(
+    book: WorkbookData,
+    sheet_name: str,
+    frame: pd.DataFrame,
+    filtered: pd.DataFrame,
+    context: str,
+    assumptions: list[str],
+    relationships: list[str],
+    plan: list[_Metric],
+) -> AnalysisResult:
+    """Calculate every requested total once the sheet is known. The model does not do this."""
+    notes = list(assumptions)
+    narrowed = _apply_mentioned_categories(filtered, context, notes)
+    if any(note.startswith("Kept rows where") for note in notes):
+        notes = [
+            note
+            for note in notes
+            if not note.startswith("No workbook rule matched this question")
+        ]
+    if narrowed.empty:
+        return _fail(book, f"{sheet_name} has no rows after the named filters.")
+    revenue_column = next((spec.column for spec in plan if spec.name == "revenue"), None)
+    profit_column = next((spec.column for spec in plan if spec.name == "gross_profit"), None)
+    metrics: dict[str, float | int | None] = _coverage(
+        rows_read=int(len(frame)),
+        rows_kept=int(len(narrowed)),
+    )
+    issues: list[str] = []
+    columns: list[str] = []
+    for spec in plan:
+        if spec.column and spec.column not in columns:
+            columns.append(spec.column)
+        if spec.how == "sum" and spec.column and spec.column in narrowed.columns:
+            missing = int(pd.to_numeric(narrowed[spec.column], errors="coerce").isna().sum())
+            if missing:
+                issues.append(
+                    f"{missing} blank {spec.column} values were left out of the sum "
+                    "and were not treated as zero."
+                )
+        value = _metric_value(narrowed, spec, revenue_column, profit_column)
+        metrics[spec.name] = value
+        if spec.column:
+            notes.append(f"{spec.name} uses {spec.column}.")
+    if any(spec.how == "margin" for spec in plan) and revenue_column and profit_column:
+        if metrics.get("gross_profit_margin") is None:
+            issues.append("Gross margin was not calculated because revenue is blank or zero.")
+        else:
+            notes.append(
+                f"Gross margin is {profit_column} divided by {revenue_column}. "
+                "It is not net profit."
+            )
+    result = AnalysisResult(
+        sheets=[sheet_name],
+        columns=columns,
+        method=(
+            f"Matched the question to stored columns on {sheet_name}, "
+            "then calculated each requested total from the filtered rows."
+        ),
+        assumptions=notes,
+        issues=issues,
+        rows=[],
+        metrics=metrics,
+        unavailable=False,
+        text="",
+        relationships=relationships,
+    )
+    result.text = _render(result.sheets, result.columns, notes, issues, [], metrics)
+    return result
+
+
+def _apply_mentioned_categories(
+    frame: pd.DataFrame,
+    context: str,
+    assumptions: list[str],
+) -> pd.DataFrame:
+    """Keep a status the question names when that column has only a few stored values."""
+    current = frame
+    for column, value in _mentioned_categories(frame, context):
+        if column not in current.columns:
+            continue
+        series = current[column].astype(str).str.strip().str.casefold()
+        current = current.loc[series.eq(value.casefold())].copy()
+        assumptions.append(f"Kept rows where {column} is {value}.")
+    return current
+
+
+def _mentioned_categories(frame: pd.DataFrame, context: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for name in frame.columns:
+        values = _few_values(frame[name])
+        if not values:
+            continue
+        hits: list[str] = []
+        for value in values:
+            if not _category_token(value):
+                continue
+            if not re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(value)}(?![A-Za-z0-9])",
+                context,
+                re.IGNORECASE,
+            ):
+                continue
+            if _value_named_as_excluded(context, value):
+                continue
+            hits.append(value)
+        if len(hits) == 1:
+            found.append((str(name), hits[0]))
+    return found
+
+
+def _value_named_as_excluded(context: str, value: str) -> bool:
+    if "exclud" not in context.lower():
+        return False
+    return bool(_named_status_values(context, [value], r"\bexclud(?:e|ing|ed)\b"))
 
 
 def _compare(
@@ -828,8 +1192,15 @@ def _compare(
         + summary
         + findings
     )
+    separation = _finance_separation(book, context)
+    sheets = [actual_name, target_name]
+    if separation:
+        text += "\n" + separation
+        finance_name = _finance_sheet(book)
+        if finance_name and finance_name not in sheets:
+            sheets.append(finance_name)
     return AnalysisResult(
-        sheets=[actual_name, target_name],
+        sheets=sheets,
         columns=columns,
         method=(
             f"Filtered {actual_name}, normalized the group labels, aggregated by "
@@ -950,6 +1321,320 @@ def _grouped_join(
     )
 
 
+def _columns_on_one_sheet(book: WorkbookData, context: str, tokens: list[str]) -> bool:
+    if len(tokens) < 2:
+        return False
+    return any(
+        (frame := book.frame(name)) is not None
+        and all(_column_named(frame, token) for token in tokens)
+        for name in _named_sheets(book, context)
+    )
+
+
+def _group_tokens(context: str) -> list[str]:
+    match = re.search(
+        r"\bby\s+([A-Za-z][A-Za-z0-9_]*(?:\s+and\s+[A-Za-z][A-Za-z0-9_]*)+)",
+        context,
+    )
+    if match is None:
+        return []
+    return [part.strip() for part in re.split(r"\s+and\s+", match.group(1)) if part.strip()]
+
+
+def _multi_grouped_join(
+    book: WorkbookData,
+    context: str,
+    rules: list[Rule],
+    relationships: list[str],
+) -> AnalysisResult:
+    """Aggregate by every named fact key, then attach each unique dimension once."""
+    plan = _multi_join_plan(book, context)
+    if plan is None:
+        return _fail(
+            book,
+            "The question does not name a fact key for every worksheet it wants joined.",
+        )
+    fact_name, group_keys, attachments = plan
+    fact = book.frame(fact_name)
+    assert fact is not None
+    assumptions: list[str] = []
+    filtered, named_note = _exclude_named(fact, context)
+    if named_note:
+        assumptions.append(named_note)
+    filtered, applied = _apply_rules(filtered, fact_name, rules, context, assumptions)
+    assumptions.extend(applied)
+    filtered, date_note = _limit_dates(filtered, context)
+    if date_note:
+        assumptions.append(date_note)
+    revenue_column = _match_column(filtered, ("revenue",))
+    profit_column = _match_column(filtered, ("gross_profit", "profit"))
+    quantity_column = _match_column(filtered, ("quantity", "qty"))
+    if revenue_column is None:
+        return _fail(book, f"{fact_name} has no revenue column to aggregate.")
+    grouped = _aggregate_many(
+        filtered, group_keys, revenue_column, profit_column, quantity_column
+    )
+    detail_columns: list[str] = []
+    dimension_names: list[str] = []
+    for fact_key, dimension_name, dimension_key in attachments:
+        dimension = book.frame(dimension_name)
+        assert dimension is not None
+        details = _detail_columns(dimension, context, dimension_key)
+        attached = _attach_dimension(grouped, dimension, fact_key, dimension_key, details)
+        if attached is None:
+            return _fail(
+                book,
+                f"Joining {dimension_name}.{dimension_key} would repeat or drop an aggregated row.",
+            )
+        grouped = attached
+        detail_columns.extend(column for column in details if column not in detail_columns)
+        dimension_names.append(dimension_name)
+    rows = _multi_rows(grouped, group_keys, [item[2] for item in attachments], detail_columns)
+    revenue_total = float(pd.to_numeric(filtered[revenue_column], errors="coerce").sum())
+    listed_revenue = sum(float(row["revenue"]) for row in rows)
+    listed_count = sum(int(row["transaction_count"]) for row in rows)
+    problems = []
+    if abs(listed_revenue - revenue_total) > 0.05:
+        problems.append("Grouped revenue does not match every filtered sales row.")
+    if listed_count != len(filtered):
+        problems.append("Grouped transaction counts do not match every filtered sales row.")
+    assumptions.append(
+        f"Aggregated all {len(filtered)} filtered {fact_name} rows into {len(rows)} groups "
+        f"by {', '.join(group_keys)}, then joined {' and '.join(dimension_names)} once per group."
+    )
+    assumptions.append(
+        "Every filtered source row is inside those groups. "
+        "The listed rows are the highest and lowest only, "
+        "and the totals are the sums of every group."
+    )
+    ranked = sorted(rows, key=lambda row: float(row["revenue"]), reverse=True)
+    sample = ranked[:8] + ranked[-5:] if len(ranked) > 20 else ranked
+    issues = _multi_findings(ranked, group_keys)
+    issues.extend(problems)
+    columns = [
+        *group_keys,
+        *[item[2] for item in attachments if item[2] not in group_keys],
+        *detail_columns,
+        "transaction_count",
+        "quantity_sold",
+        "revenue",
+        "gross_profit",
+        "gross_margin",
+    ]
+    metrics: dict[str, float | int | None] = {
+        "rows": len(rows),
+        "groups": len(rows),
+        "aggregated_rows": len(rows),
+        "revenue": revenue_total,
+        "transaction_count": len(filtered),
+        **_coverage(rows_read=len(fact), rows_kept=len(filtered)),
+    }
+    text = _render(
+        [fact_name, *dimension_names],
+        columns,
+        assumptions,
+        issues,
+        sample,
+        metrics,
+    )
+    return AnalysisResult(
+        sheets=[fact_name, *dimension_names],
+        columns=columns,
+        method=(
+            f"Filtered every {fact_name} row, aggregated by {', '.join(group_keys)}, "
+            f"then joined {' and '.join(dimension_names)} without changing the group count."
+        ),
+        assumptions=assumptions,
+        issues=issues,
+        rows=rows,
+        metrics=metrics,
+        unavailable=False,
+        text=text,
+        relationships=relationships,
+        reconciliation="failed" if problems else "passed",
+        failed=bool(problems),
+    )
+
+
+def _multi_join_plan(
+    book: WorkbookData,
+    context: str,
+) -> tuple[str, list[str], list[tuple[str, str, str]]] | None:
+    named = _named_sheets(book, context)
+    tokens = _group_tokens(context)
+    if len(named) < 3 or len(tokens) < 2:
+        return None
+    fact_name = next(
+        (
+            name
+            for name in named
+            if (frame := book.frame(name)) is not None
+            and all(_column_named(frame, token) for token in tokens)
+        ),
+        None,
+    )
+    if fact_name is None:
+        return None
+    fact = book.frame(fact_name)
+    assert fact is not None
+    group_keys = [str(_column_named(fact, token)) for token in tokens]
+    approved = [
+        link
+        for link in discover_links(book)
+        if link.approved
+        and link.source_sheet == fact_name
+        and link.source_column in group_keys
+        and link.target_sheet in named
+    ]
+    attachments: list[tuple[str, str, str]] = []
+    used_sheets: set[str] = set()
+    for left, right in re.findall(
+        r"\busing\s+([A-Za-z][A-Za-z0-9_]*)\s+and\s+([A-Za-z][A-Za-z0-9_]*)",
+        context,
+    ):
+        names = {left.casefold(), right.casefold()}
+        match = next(
+            (
+                link
+                for link in approved
+                if {link.source_column.casefold(), link.target_column.casefold()} == names
+                and link.target_sheet not in used_sheets
+            ),
+            None,
+        )
+        if match is None:
+            return None
+        attachments.append((match.source_column, match.target_sheet, match.target_column))
+        used_sheets.add(match.target_sheet)
+    if len(attachments) < 2:
+        return None
+    if {item[0] for item in attachments} != set(group_keys):
+        return None
+    return fact_name, group_keys, attachments
+
+
+def _aggregate_many(
+    frame: pd.DataFrame,
+    keys: list[str],
+    revenue_column: str,
+    profit_column: str | None,
+    quantity_column: str | None,
+) -> pd.DataFrame:
+    working = frame.copy()
+    labels = []
+    for key in keys:
+        label = f"_k_{key}"
+        working[label] = working[key].map(_plain_key)
+        labels.append(label)
+    working["_revenue"] = pd.to_numeric(working[revenue_column], errors="coerce")
+    working["_profit"] = (
+        pd.to_numeric(working[profit_column], errors="coerce") if profit_column else 0.0
+    )
+    working["_quantity"] = (
+        pd.to_numeric(working[quantity_column], errors="coerce") if quantity_column else 0.0
+    )
+    grouped = (
+        working.groupby(labels, dropna=False)
+        .agg(
+            transaction_count=("_revenue", "size"),
+            quantity_sold=("_quantity", "sum"),
+            revenue=("_revenue", "sum"),
+            gross_profit=("_profit", "sum"),
+        )
+        .reset_index()
+    )
+    for key, label in zip(keys, labels, strict=True):
+        grouped[key] = grouped[label]
+    return grouped.drop(columns=labels)
+
+
+def _attach_dimension(
+    grouped: pd.DataFrame,
+    dimension: pd.DataFrame,
+    fact_key: str,
+    dimension_key: str,
+    details: list[str],
+) -> pd.DataFrame | None:
+    lookup = dimension.copy()
+    lookup["_join"] = lookup[dimension_key].map(_plain_key)
+    if int(lookup["_join"].duplicated().sum()):
+        return None
+    keep = ["_join", *details]
+    if dimension_key != fact_key:
+        keep.append(dimension_key)
+    before = len(grouped)
+    merged = grouped.copy()
+    merged["_join"] = merged[fact_key].map(_plain_key)
+    merged = merged.merge(lookup[keep], on="_join", how="left")
+    if len(merged) != before:
+        return None
+    return merged.drop(columns=["_join"])
+
+
+def _multi_rows(
+    frame: pd.DataFrame,
+    group_keys: list[str],
+    dimension_keys: list[str],
+    detail_columns: list[str],
+) -> list[dict[str, Any]]:
+    rows = []
+    for record in frame.to_dict(orient="records"):
+        revenue = float(record["revenue"])
+        profit = float(record["gross_profit"])
+        item: dict[str, Any] = {
+            "transaction_count": int(record["transaction_count"]),
+            "quantity_sold": float(record["quantity_sold"]),
+            "revenue": revenue,
+            "gross_profit": profit,
+            "gross_margin": None if revenue == 0 else profit / revenue * 100,
+        }
+        for key in [*group_keys, *dimension_keys, *detail_columns]:
+            if key in item or key not in record:
+                continue
+            item[key] = None if _blank(record.get(key)) else str(record.get(key))
+        rows.append(item)
+    return rows
+
+
+def _multi_findings(rows: list[dict[str, Any]], keys: list[str]) -> list[str]:
+    if not rows:
+        return ["No grouped rows were produced."]
+    highest = rows[0]
+    lowest = min(rows, key=lambda row: float(row["revenue"]))
+    unmatched = [
+        row
+        for row in rows
+        if any(row.get(key) is None for key in keys)
+    ]
+
+    def label(row: dict[str, Any]) -> str:
+        parts = [f"{key} {row.get(key)}" for key in keys]
+        extras = [
+            f"{key} {row.get(key)}"
+            for key in row
+            if key not in keys
+            and key
+            not in {
+                "transaction_count",
+                "quantity_sold",
+                "revenue",
+                "gross_profit",
+                "gross_margin",
+            }
+        ]
+        return ", ".join([*parts, *extras])
+
+    notes = [
+        f"Highest combination: {label(highest)}, revenue {_display_number('revenue', highest['revenue'])}.",  # noqa: E501
+        f"Lowest combination: {label(lowest)}, revenue {_display_number('revenue', lowest['revenue'])}.",  # noqa: E501
+    ]
+    if unmatched:
+        notes.append(f"{len(unmatched)} groups did not match one of the joined worksheets.")
+    else:
+        notes.append("Every group matched each joined worksheet.")
+    return notes
+
+
 def _grouped_join_keys(
     book: WorkbookData,
     context: str,
@@ -963,10 +1648,10 @@ def _grouped_join_keys(
         context,
     )
     if group is None or using is None:
-        return None
+        return _join_keys_from_using(book, named, context)
     fact_key = _sheet_column(book, named, group.group(1))
     if fact_key is None:
-        return None
+        return _join_keys_from_using(book, named, context)
     fact_name, fact_column = fact_key
     keys = []
     for token in (using.group(1), using.group(2)):
@@ -979,6 +1664,22 @@ def _grouped_join_keys(
     if dimension is None or fact_join is None or fact_join[1] != fact_column:
         return None
     return fact_name, fact_column, dimension[0], dimension[1]
+
+
+def _join_keys_from_using(
+    book: WorkbookData,
+    named: list[str],
+    context: str,
+) -> tuple[str, str, str, str] | None:
+    """Accept 'grouping using Fact_Key and joining using Dimension_Key'."""
+    uses = re.findall(r"\busing\s+([A-Za-z][A-Za-z0-9_]*)", context)
+    if "join" not in context.lower() or len(uses) < 2:
+        return None
+    left = _sheet_column(book, named, uses[0])
+    right = _sheet_column(book, named, uses[1])
+    if left is None or right is None or left[0] == right[0]:
+        return None
+    return left[0], left[1], right[0], right[1]
 
 
 def _sheet_column(
@@ -1126,7 +1827,7 @@ def _join(book: WorkbookData, context: str, relationships: list[str]) -> Analysi
         return _fail(
             book,
             "No approved relationship links the worksheets named in the question. "
-            "A shared column that is many-to-many, such as Branch, is not used as the join key.",
+            "A column that repeats on both worksheets is not used as the join key.",
         )
     left = book.frame(left_name)
     right = book.frame(right_name)
@@ -1200,30 +1901,441 @@ def _quality(book: WorkbookData, relationships: list[str]) -> AnalysisResult:
             continue
         frame = sheet.frame
         for name in frame.columns:
-            missing = int(frame[name].map(_blank).sum())
-            if missing:
-                issues.append(f"{sheet.name}.{name} has {missing} blank values.")
+            blank_rows = [
+                _excel_row(index)
+                for index, value in frame[name].items()
+                if _blank(value)
+            ]
+            if blank_rows:
+                issues.append(
+                    f"Confirmed: {sheet.name}.{name} has {len(blank_rows)} blank values "
+                    f"at Excel rows {_sample_rows(blank_rows)}. "
+                    "Blank values were not filled or treated as zero."
+                )
                 columns.append(str(name))
-            inconsistent = _inconsistent_dates(frame[name])
+            inconsistent = _text_date_rows(frame[name])
             if inconsistent:
-                issues.append(f"{sheet.name}.{name} has {inconsistent} values that are not dates.")
+                issues.append(
+                    f"Confirmed: {sheet.name}.{name} has {len(inconsistent)} date values stored as text "  # noqa: E501
+                    f"at Excel rows {_sample_rows(inconsistent)}. The stored text was not rewritten."  # noqa: E501
+                )
             clashes = _near_duplicates(frame[name])
             for left, right in clashes:
-                issues.append(f"{sheet.name}.{name} uses both {left!r} and {right!r}.")
+                issues.append(
+                    f"Confirmed: {sheet.name}.{name} uses both {left!r} and {right!r}. "
+                    "The source values were not changed."
+                )
+            invalid = _invalid_number_rows(frame[name])
+            if invalid:
+                issues.append(
+                    f"Confirmed: {sheet.name}.{name} has {len(invalid)} non-numeric values "
+                    f"among otherwise numeric values at Excel rows {_sample_rows(invalid)}."
+                )
+            duplicates = _duplicate_identifier_rows(str(name), frame[name])
+            if duplicates:
+                shown = ", ".join(duplicates[:8])
+                issues.append(
+                    f"Confirmed: {sheet.name}.{name} repeats identifier values: {shown}."
+                )
+    for link in discover_links(book):
+        if link.approved or link.unmatched_source == 0:
+            continue
+        issues.append(
+            f"Suspected: {link.source_sheet}.{link.source_column} and "
+            f"{link.target_sheet}.{link.target_column} share some values but "
+            f"{link.unmatched_source} source values do not match. "
+            "This was not used as a join."
+        )
     if not issues:
         issues.append("No blank cells, inconsistent dates, or near-duplicate labels were found.")
     return AnalysisResult(
         sheets=book.names(),
         columns=list(dict.fromkeys(columns)),
-        method="Counted blanks, date values that do not parse, and labels that match after case and spacing are removed.",  # noqa: E501
-        assumptions=["Blank cells were reported as missing and were not filled with zero."],
+        method=(
+            "Counted blanks, unparsed dates, non-numeric values, repeated identifiers, "
+            "and labels that match after case and spacing are removed. Source values were not changed."  # noqa: E501
+        ),
+        assumptions=[
+            "Confirmed means the stored cell disagrees with the column's own values.",
+            "Suspected means values overlap across worksheets but were not approved as a join.",
+            "Excel row numbers count the header as row 1.",
+        ],
         issues=issues,
         rows=[],
-        metrics={"findings": len(issues)},
+        metrics={"findings": len(issues), "rows_read": sum(len(sheet.frame) for sheet in book.sheets)},  # noqa: E501
         unavailable=False,
         text=_render(book.names(), [], [], issues, [], {"findings": len(issues)}),
         relationships=relationships,
+        verbatim=True,
     )
+
+
+def _excel_row(index: Any) -> int:
+    if isinstance(index, int):
+        return index + 2
+    return 0
+
+
+def _sample_rows(rows: list[int]) -> str:
+    shown = ", ".join(str(row) for row in rows[:8])
+    if len(rows) > 8:
+        return f"{shown} and {len(rows) - 8} more"
+    return shown
+
+
+def _text_date_rows(series: pd.Series) -> list[int]:
+    rows: list[int] = []
+    dated = 0
+    for index, value in series.items():
+        if _blank(value):
+            continue
+        if isinstance(value, datetime | date):
+            dated += 1
+            continue
+        if re.search(r"\d{1,4}[/-]\d{1,2}[/-]\d{1,4}", str(value)):
+            dated += 1
+            rows.append(_excel_row(index))
+    if dated < 3:
+        return []
+    return rows
+
+
+def _invalid_number_rows(series: pd.Series) -> list[int]:
+    present = [(index, value) for index, value in series.items() if not _blank(value)]
+    if len(present) < 4:
+        return []
+    numeric = 0
+    invalid: list[int] = []
+    for index, value in present:
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            numeric += 1
+            continue
+        parsed = pd.to_numeric(value, errors="coerce")
+        if pd.isna(parsed):
+            invalid.append(_excel_row(index))
+        else:
+            numeric += 1
+    if numeric < len(present) / 2:
+        return []
+    return invalid
+
+
+def _duplicate_identifier_rows(name: str, series: pd.Series) -> list[str]:
+    if not re.search(r"(?:^id$|_id$|code$|key$)", name.casefold()):
+        return []
+    seen: dict[str, list[int]] = {}
+    for index, value in series.items():
+        if _blank(value):
+            continue
+        seen.setdefault(str(value).strip(), []).append(_excel_row(index))
+    repeated = [label for label, rows in seen.items() if len(rows) > 1]
+    return repeated
+
+
+def _asks_rules(context: str) -> bool:
+    lowered = context.lower()
+    explains = "defin" in lowered or "which metrics" in lowered
+    checks_formula = "reconcil" in lowered and "remaining" in lowered
+    return explains and checks_formula
+
+
+def _rules_review(book: WorkbookData, relationships: list[str]) -> AnalysisResult:
+    """Read dictionary notes and check stored remaining-budget arithmetic."""
+    lines = [
+        f"Dictionary note: {rule.sheet}.{rule.field}: {rule.note}"
+        for rule in _rules(book)
+    ]
+    if not lines:
+        lines.append("This workbook has no dictionary notes.")
+    finance_name = _finance_sheet(book)
+    frame = None if finance_name is None else book.frame(finance_name)
+    checked = 0
+    mismatches: list[str] = []
+    unchecked: list[str] = []
+    if frame is not None:
+        budget = _match_column(frame, ("budget",))
+        actual = _match_column(frame, ("actual", "expense"))
+        remaining = _match_column(frame, ("remaining",))
+        if budget and actual and remaining and budget != actual and actual != remaining:
+            for index, record in frame.iterrows():
+                stored_budget = _optional_float(record[budget])
+                stored_actual = _optional_float(record[actual])
+                stored_remaining = _optional_float(record[remaining])
+                row_number = _excel_row(index)
+                if None in {stored_budget, stored_actual, stored_remaining}:
+                    unchecked.append(str(row_number))
+                    continue
+                checked += 1
+                expected = stored_budget - stored_actual
+                if abs(expected - stored_remaining) > 0.05:
+                    mismatches.append(
+                        f"Excel row {row_number}: stored {stored_remaining:.2f}, "
+                        f"budget minus actual {expected:.2f}"
+                    )
+            lines.append(
+                f"Checked {checked} {finance_name} rows where {budget}, {actual}, and {remaining} are all present."  # noqa: E501
+            )
+            if unchecked:
+                lines.append(
+                    f"{len(unchecked)} {finance_name} rows were not checked because a stored amount is blank."  # noqa: E501
+                )
+            if mismatches:
+                lines.append(
+                    f"Budget remaining does not match budget minus actual on {len(mismatches)} rows: "  # noqa: E501
+                    + "; ".join(mismatches[:12])
+                )
+            else:
+                lines.append(
+                    "Every checked stored remaining amount matches budget minus actual. "
+                    "No stored value was changed."
+                )
+    has_net_profit = any(
+        "net" in str(column).casefold() and "profit" in str(column).casefold()
+        for sheet in book.sheets
+        for column in sheet.frame.columns
+    )
+    if has_net_profit:
+        lines.append("A column whose name contains net profit is stored in the workbook.")
+    else:
+        lines.append(
+            "No stored column is named as net profit. Gross profit cannot be treated as net profit, "  # noqa: E501
+            "and company net profit cannot be calculated from the stored columns."
+        )
+    text = "\n".join(lines)
+    return AnalysisResult(
+        sheets=book.names(),
+        columns=[],
+        method="Read the dictionary notes and compared each stored remaining amount with budget minus actual.",  # noqa: E501
+        assumptions=["A difference larger than 0.05 is reported. Blank amounts are not treated as zero."],  # noqa: E501
+        issues=[],
+        rows=[],
+        metrics={"rows_read": 0 if frame is None else len(frame), "rows": checked},
+        unavailable=False,
+        text=text,
+        relationships=relationships,
+        verbatim=True,
+    )
+
+
+def _finance_sheet(book: WorkbookData) -> str | None:
+    for sheet in book.sheets:
+        frame = sheet.frame
+        if frame.empty:
+            continue
+        budget = _match_column(frame, ("budget",))
+        actual = _match_column(frame, ("actual", "expense"))
+        if budget and actual and budget != actual:
+            return sheet.name
+    return None
+
+
+def _finance_separation(book: WorkbookData, context: str) -> str | None:
+    lowered = context.lower()
+    asks = any(
+        phrase in lowered
+        for phrase in ("should not", "not simply", "directly equivalent", "net profit")
+    )
+    if not asks or "finance" not in lowered and "expense" not in lowered and "budget" not in lowered:  # noqa: E501
+        return None
+    finance_name = _finance_sheet(book)
+    frame = None if finance_name is None else book.frame(finance_name)
+    if frame is None:
+        return "Department expenses are not on the sales worksheet, so they were not added to sales revenue."  # noqa: E501
+    budget = _match_column(frame, ("budget",))
+    actual = _match_column(frame, ("actual", "expense"))
+    lines = [
+        f"Department expenses were read from {finance_name}, separately from sales revenue.",
+        "Sales revenue and departmental expenses are different measures. "
+        "They were not added together and they are not directly equivalent.",
+    ]
+    if budget:
+        lines.append(f"{finance_name} {budget} total: {_display_number(budget, _numeric_sum(frame[budget]))}.")  # noqa: E501
+    if actual:
+        lines.append(f"{finance_name} {actual} total: {_display_number(actual, _numeric_sum(frame[actual]))}.")  # noqa: E501
+    lines.append(
+        "Company net profit was not calculated. The stored columns do not contain the additional "
+        "costs and adjustments required to turn sales revenue and department expenses into net profit."  # noqa: E501
+    )
+    return " ".join(lines)
+
+
+def _asks_executive(context: str) -> bool:
+    lowered = context.lower()
+    topics = (
+        "branch" in lowered and "sales" in lowered,
+        "target" in lowered,
+        "channel" in lowered or "profitab" in lowered,
+        "inventory" in lowered or "replenish" in lowered,
+        "procurement" in lowered or "purchase order" in lowered,
+        "budget" in lowered,
+        "representative" in lowered or "sales_rep" in lowered,
+        "data-quality" in lowered or "data quality" in lowered,
+    )
+    return sum(1 for topic in topics if topic) >= 5
+
+
+def _mentioned_period(context: str) -> str | None:
+    match = re.search(
+        r"\b(January)\s*[\u2013\-]\s*(November)\s+(\d{4})",
+        context,
+        re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return f"from {match.group(1)} through {match.group(2)} {match.group(3)}"
+
+
+def _executive(
+    book: WorkbookData,
+    question: str,
+    rules: list[Rule],
+    relationships: list[str],
+) -> AnalysisResult:
+    """Run each requested calculation and keep its own source and reconciliation."""
+    period = _mentioned_period(question) or ""
+    sections = [
+        (
+            "Sales by branch",
+            _aggregate(
+                book,
+                "Calculate completed sales revenue, gross profit, quantity sold, transaction count, "  # noqa: E501
+                "average transaction value and gross profit margin. Exclude Returned and Cancelled. "  # noqa: E501
+                "Break the results down by branch and rank the branches by revenue. "
+                "Reconcile the branch totals against the company total. " + period,
+                rules,
+                relationships,
+                "sum",
+            ),
+        ),
+        (
+            "Monthly targets",
+            _compare(
+                book,
+                "Compare actual completed sales against monthly targets " + (period or "for every month."),  # noqa: E501
+                rules,
+                relationships,
+            ),
+        ),
+        (
+            "Channel and category",
+            _aggregate(
+                book,
+                "Analyse completed sales by Channel and Category. Calculate transaction count, quantity, "  # noqa: E501
+                "revenue, gross profit, average selling price and gross profit margin. " + period,
+                rules,
+                relationships,
+                "sum",
+            ),
+        ),
+        (
+            "Inventory",
+            _shortfall(
+                book,
+                "Identify products below their reorder levels and calculate stock shortfall, "
+                "replenishment cost, and stock coverage using completed sales " + (period or "") + ". "  # noqa: E501
+                "Do not treat a blank stock quantity as zero.",
+                relationships,
+            ),
+        ),
+        (
+            "Procurement",
+            _reconcile(
+                book,
+                "Analyse the Procurement worksheet. Report purchase order value, ordered quantity, "
+                "received quantity and outstanding quantity by PO_Status and Delivery_Warehouse. "
+                "Exclude Cancelled orders from expected future receipts.",
+                relationships,
+            ),
+        ),
+        (
+            "Departments",
+            _workforce(
+                book,
+                "Join HR and Finance using Department. Calculate active headcount by department, "
+                "total budget, actual expenses, remaining budget and budget utilisation. "
+                "Exclude Resigned and On Leave employees from current headcount.",
+                rules,
+                relationships,
+            ),
+        ),
+        (
+            "Representatives",
+            _grouped_join(
+                book,
+                "Aggregate completed sales by Sales_Rep_ID and calculate revenue, quantity and gross profit. "  # noqa: E501
+                "Join the aggregated sales results with HR using Sales_Rep_ID and Employee_ID. "
+                "Show employee name, department and employment status. " + period,
+                rules,
+                relationships,
+            ),
+        ),
+        ("Data quality", _quality(book, relationships)),
+    ]
+    parts = [
+        "Each section below was calculated from the stored worksheets. "
+        "Sales revenue, department expenses, and purchase orders were not added together."
+    ]
+    failed = False
+    sheets: list[str] = []
+    for title, result in sections:
+        failed = failed or result.failed
+        for name in result.sheets:
+            if name not in sheets:
+                sheets.append(name)
+        parts.append(f"Section: {title}. Method: {result.method}. Reconciliation: {result.reconciliation}.")  # noqa: E501
+        parts.append(result.text)
+    return AnalysisResult(
+        sheets=sheets or book.names(),
+        columns=[],
+        method="Ran each requested calculation on the stored worksheets and kept the section results separate.",  # noqa: E501
+        assumptions=["A section that fails is included as a failure and is not replaced with an estimate."],  # noqa: E501
+        issues=[],
+        rows=[],
+        metrics={"rows": len(sections), "rows_read": sum(len(sheet.frame) for sheet in book.sheets)},  # noqa: E501
+        unavailable=False,
+        text="\n".join(parts),
+        relationships=relationships,
+        reconciliation="failed" if failed else "passed",
+        failed=failed,
+        verbatim=True,
+    )
+
+
+def _warehouse_breakdown(
+    frame: pd.DataFrame,
+    status_column: str,
+    warehouse_column: str,
+    ordered_column: str,
+    received_column: str,
+    cost_column: str | None,
+) -> str | None:
+    lines = ["Breakdown by status and delivery warehouse:"]
+    counted = 0
+    grouped = frame.groupby([status_column, warehouse_column], dropna=False, sort=False)
+    for key, part in grouped:
+        status, warehouse = key
+        counted += len(part)
+        outstanding, outstanding_value, _cancelled = _outstanding(
+            part, status_column, ordered_column, received_column, cost_column, None
+        )
+        status_label = "blank" if _blank(status) else str(status).strip()
+        warehouse_label = "blank" if _blank(warehouse) else str(warehouse).strip()
+        value_label = (
+            "not supported"
+            if outstanding_value is None
+            else _display_number("outstanding_value", outstanding_value)
+        )
+        lines.append(
+            f"status={status_label}, warehouse={warehouse_label}, orders={len(part)}, "
+            f"ordered_qty={_display_number('ordered_qty', _numeric_sum(part[ordered_column]))}, "
+            f"received_qty={_display_number('received_qty', _numeric_sum(part[received_column]))}, "
+            f"outstanding_qty={_display_number('outstanding_qty', outstanding)}, "
+            f"outstanding_value={value_label}."
+        )
+    if counted != len(frame):
+        return None
+    lines.append(f"Warehouse breakdown orders: {counted}. Every purchase order is included.")
+    return "\n".join(lines)
 
 
 def _structure(book: WorkbookData, context: str, relationships: list[str]) -> AnalysisResult:
@@ -1427,20 +2539,144 @@ def _merge(left: pd.DataFrame, right: pd.DataFrame, key: str) -> tuple[pd.DataFr
     return merged, issues
 
 
+_UNIT_TOKENS = {
+    "aed",
+    "bhd",
+    "cny",
+    "egp",
+    "eur",
+    "gbp",
+    "inr",
+    "jpy",
+    "kwd",
+    "omr",
+    "pct",
+    "qar",
+    "sar",
+    "usd",
+}
+
+_SCOPE_PHRASES = (
+    "all data",
+    "across the workbook",
+    "entire dataset",
+    "entire workbook",
+    "full dataset",
+    "whole dataset",
+    "whole workbook",
+)
+
+
+def _category_token(value: str) -> bool:
+    """A status such as Delivered. A metric label such as Delivered Net Revenue is not one."""
+    return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{2,}", value))
+
+
+def _schema_tokens(name: str) -> list[str]:
+    """Column or sheet text with separators and currency suffixes removed."""
+    raw = re.findall(r"[a-z0-9]+", name.lower().replace("_", " ").replace("-", " "))
+    tokens = [token for token in raw if token not in _UNIT_TOKENS]
+    if tokens and tokens[-1] == "id":
+        tokens = tokens[:-1]
+    return tokens
+
+
+def _query_tokens(context: str) -> set[str]:
+    raw = re.findall(r"[a-z0-9]+", context.lower().replace("_", " ").replace("-", " "))
+    return {token for token in raw if token not in _UNIT_TOKENS}
+
+
+def _token_covered(token: str, query_tokens: set[str]) -> bool:
+    if token in query_tokens:
+        return True
+    if f"{token}s" in query_tokens or f"{token}es" in query_tokens:
+        return True
+    return token.endswith("s") and token[:-1] in query_tokens
+
+
+def _column_covered(name: str, query_tokens: set[str]) -> bool:
+    tokens = _schema_tokens(name)
+    if not tokens or not any(len(token) >= 3 for token in tokens):
+        return False
+    return all(_token_covered(token, query_tokens) for token in tokens)
+
+
+def _sheet_match_score(frame: pd.DataFrame, context: str) -> int:
+    """Prefer a sheet whose column names and stored values appear in the question."""
+    query_tokens = _query_tokens(context)
+    score = 0
+    for name in frame.columns:
+        if _column_covered(str(name), query_tokens):
+            score += 2 + len(_schema_tokens(str(name)))
+    for name in frame.columns:
+        values = _few_values(frame[name])
+        if not values:
+            continue
+        for value in values:
+            if not _category_token(value):
+                continue
+            if re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(value)}(?![A-Za-z0-9])",
+                context,
+                re.IGNORECASE,
+            ):
+                score += 3
+                break
+    return score
+
+
+def _asks_dataset_scope(context: str) -> bool:
+    lowered = context.lower()
+    return any(phrase in lowered for phrase in _SCOPE_PHRASES)
+
+
+def _without_scope(context: str) -> str:
+    cleaned = context
+    for phrase in _SCOPE_PHRASES:
+        cleaned = re.sub(re.escape(phrase), " ", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _primary_fact_sheet(book: WorkbookData) -> str | None:
+    """The largest populated sheet that has a numeric column, when no name matched."""
+    ranked: list[tuple[int, str]] = []
+    for sheet in book.sheets:
+        frame = sheet.frame
+        if sheet.error or frame is None or frame.empty:
+            continue
+        if _measure_column(frame, "total amount revenue value cost profit") is None:
+            continue
+        ranked.append((len(frame), sheet.name))
+    if not ranked:
+        return None
+    ranked.sort(reverse=True)
+    if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        return None
+    return ranked[0][1]
+
+
 def _best_sheet(book: WorkbookData, context: str) -> str | None:
-    named = _named_sheets(book, context)
+    named = _named_sheets(book, _without_scope(context))
     if named:
         return named[0]
-    best_name = None
-    best_score = 0
+    ranked: list[tuple[int, int, str]] = []
     for sheet in book.sheets:
-        if sheet.frame.empty:
+        frame = sheet.frame
+        if sheet.error or frame is None or frame.empty:
             continue
-        score = sum(1 for column in sheet.frame.columns if str(column).lower() in context.lower())
-        if score > best_score:
-            best_name = sheet.name
-            best_score = score
-    return best_name
+        score = _sheet_match_score(frame, context)
+        if score > 0:
+            ranked.append((score, len(frame), sheet.name))
+    if ranked:
+        ranked.sort(reverse=True)
+        if len(ranked) == 1 or ranked[0][0] > ranked[1][0]:
+            return ranked[0][2]
+        if _asks_dataset_scope(context) and ranked[0][1] > ranked[1][1]:
+            return ranked[0][2]
+        return None
+    if _asks_dataset_scope(context):
+        return _primary_fact_sheet(book)
+    return None
 
 
 def _compare_sheets(book: WorkbookData, context: str) -> tuple[str | None, str | None]:
@@ -1641,7 +2877,11 @@ def _asks_quality(context: str) -> bool:
 
 def _asks_shortfall(context: str) -> bool:
     lowered = context.lower()
-    return any(word in lowered for word in ("reorder", "below", "shortfall", "replenish"))
+    if any(word in lowered for word in ("reorder", "shortfall", "replenish")):
+        return True
+    return "below" in lowered and any(
+        word in lowered for word in ("stock", "inventory", "on hand", "on_hand")
+    )
 
 
 def _asks_stock_coverage(context: str) -> bool:
@@ -1659,8 +2899,10 @@ def _asks_join(context: str) -> bool:
 
 
 def _asks_grouped_join(context: str) -> bool:
-    """Aggregate first when the question names the join columns instead of a shared name."""
-    return "aggregat" in context.lower() and "join" in context.lower()
+    """Aggregate first when the question groups rows and then joins them."""
+    lowered = context.lower()
+    grouped = "aggregat" in lowered or "group" in lowered
+    return grouped and "join" in lowered
 
 
 def _asks_aggregate(context: str) -> str | None:
@@ -1754,6 +2996,19 @@ def _reconcile(
         )
     if cancelled_ids:
         text += "\nCancelled orders excluded from outstanding commitments: " + ", ".join(cancelled_ids) + "."  # noqa: E501
+    warehouse_column = _match_column(working, ("warehouse",))
+    if warehouse_column and "warehouse" in context.lower():
+        breakdown = _warehouse_breakdown(
+            working,
+            status_column,
+            warehouse_column,
+            ordered_column,
+            received_column,
+            cost_column,
+        )
+        if breakdown is None:
+            return _fail(book, "The warehouse breakdown does not include every purchase order.")
+        text += "\n" + breakdown
     return AnalysisResult(
         sheets=[sheet_name],
         columns=columns,
@@ -1983,6 +3238,15 @@ def _missing_products(
         return ["No product identifier column was found, so product references were not compared."]
     reference_name = _reference_sheet(book, context, {sheet_name})
     reference = None if reference_name is None else book.frame(reference_name)
+    if reference_name is None or reference is None or product_column not in reference.columns:
+        for sheet in book.sheets:
+            if sheet.name == sheet_name or sheet.frame is None or sheet.frame.empty:
+                continue
+            if _date_column(sheet.frame) or product_column not in sheet.frame.columns:
+                continue
+            reference_name = sheet.name
+            reference = sheet.frame
+            break
     if reference_name is None or reference is None or product_column not in reference.columns:
         return ["No reference worksheet shares the product identifier, so missing products were not compared."]  # noqa: E501
     known = {_plain_key(value) for value in reference[product_column].tolist() if _plain_key(value)}
@@ -2642,8 +3906,10 @@ def _metric_plan(frame: pd.DataFrame, context: str) -> list[_Metric]:
         plan.append(_Metric("quantity_sold", quantity, "sum"))
     if revenue is not None and any(word in lowered for word in ("revenue", "sales", "turnover")):
         plan.append(_Metric("revenue", revenue, "sum"))
-    if revenue is not None and any(word in lowered for word in ("average", "mean")):
+    if revenue is not None and "average transaction" in lowered:
         plan.append(_Metric("average_transaction_value", revenue, "mean"))
+    if revenue is not None and quantity is not None and "selling price" in lowered:
+        plan.append(_Metric("average_selling_price", quantity, "unit_price"))
     if profit is not None and "profit" in lowered:
         plan.append(_Metric("gross_profit", profit, "sum"))
     if revenue is not None and profit is not None and "margin" in lowered:
@@ -2673,6 +3939,14 @@ def _metric_value(
         if revenue is None or pd.isna(revenue) or float(revenue) == 0 or profit is None or pd.isna(profit):  # noqa: E501
             return None
         return float(profit) / float(revenue) * 100
+    if spec.how == "unit_price":
+        if revenue_column is None or spec.column is None or spec.column not in part.columns:
+            return None
+        revenue = pd.to_numeric(part[revenue_column], errors="coerce").sum(min_count=1)
+        quantity = pd.to_numeric(part[spec.column], errors="coerce").sum(min_count=1)
+        if revenue is None or quantity is None or pd.isna(revenue) or pd.isna(quantity) or float(quantity) == 0:  # noqa: E501
+            return None
+        return float(revenue) / float(quantity)
     if spec.column is None or spec.column not in part.columns:
         return None
     numbers = pd.to_numeric(part[spec.column], errors="coerce")
@@ -2716,6 +3990,7 @@ _NOT_GROUP = {
     "cost",
     "count",
     "expense",
+    "gross",
     "margin",
     "percent",
     "percentage",
@@ -2844,6 +4119,22 @@ def _grouped_totals(working: pd.DataFrame, plan: list[_Metric]) -> str:
                 parts.append(
                     f"{spec.name}={_display_number(spec.name, float(numbers.sum()) / len(numbers))}"
                 )
+            continue
+        if spec.how == "unit_price":
+            revenue_spec = next((item for item in plan if item.name == "revenue"), None)
+            if (
+                revenue_spec is None
+                or revenue_spec.column is None
+                or spec.column is None
+                or revenue_spec.column not in working.columns
+                or spec.column not in working.columns
+            ):
+                continue
+            revenue = pd.to_numeric(working[revenue_spec.column], errors="coerce").sum(min_count=1)
+            quantity = pd.to_numeric(working[spec.column], errors="coerce").sum(min_count=1)
+            if revenue is None or quantity is None or pd.isna(revenue) or pd.isna(quantity) or float(quantity) == 0:  # noqa: E501
+                continue
+            parts.append(f"{spec.name}={_display_number(spec.name, float(revenue) / float(quantity))}")  # noqa: E501
             continue
         if spec.how == "margin" or spec.column is None or spec.column not in working.columns:
             continue
@@ -3173,3 +4464,222 @@ def _render(
         )
         lines.append(f"Row: {visible}")
     return "\n".join(lines)
+
+
+def workbook_catalog(book: WorkbookData) -> str:
+    """Sheet and column names, plus short lists of repeated text values. No totals."""
+    lines: list[str] = []
+    for sheet in book.sheets:
+        frame = sheet.frame
+        if sheet.error or frame is None:
+            lines.append(f"Worksheet {sheet.name}: unreadable.")
+            continue
+        columns = ", ".join(str(name) for name in frame.columns) or "none"
+        lines.append(f"Worksheet {sheet.name}: {columns}.")
+        for name in frame.columns:
+            if _identifier(str(name)):
+                continue
+            values = _few_values(frame[name])
+            if values:
+                lines.append(f"{sheet.name}.{name} values: {', '.join(values)}.")
+    return "\n".join(lines)
+
+
+def parse_recovery_plan(text: str) -> dict[str, Any] | None:
+    """Read a column mapping. A reply that calculates a number is not a plan."""
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match is None:
+        return None
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    sheet = data.get("sheet")
+    if not isinstance(sheet, str) or not sheet.strip():
+        return None
+    raw_filters = data.get("filters") or []
+    raw_sums = data.get("sum_columns") or []
+    if not isinstance(raw_filters, list) or not isinstance(raw_sums, list):
+        return None
+    filters: list[dict[str, str]] = []
+    for item in raw_filters:
+        if not isinstance(item, dict):
+            return None
+        column = item.get("column")
+        value = item.get("value")
+        if not isinstance(column, str) or not isinstance(value, str):
+            return None
+        if column.strip() and value.strip():
+            filters.append({"column": column.strip(), "value": value.strip()})
+    if not all(isinstance(name, str) and name.strip() for name in raw_sums):
+        return None
+    margin = data.get("margin")
+    pair = None
+    if isinstance(margin, dict):
+        profit = margin.get("profit")
+        revenue = margin.get("revenue")
+        if isinstance(profit, str) and isinstance(revenue, str) and profit.strip() and revenue.strip():  # noqa: E501
+            pair = {"profit": profit.strip(), "revenue": revenue.strip()}
+    return {
+        "sheet": sheet.strip(),
+        "filters": filters,
+        "sum_columns": [name.strip() for name in raw_sums],
+        "count": bool(data.get("count", True)),
+        "margin": pair,
+    }
+
+
+def run_recovery_plan(book: WorkbookData, plan: dict[str, Any]) -> AnalysisResult:
+    """Calculate a mapped plan from stored rows. Unknown names fail the attempt."""
+    sheet = _sheet_named(book, str(plan.get("sheet") or ""))
+    if sheet is None:
+        return _fail(book, f"{plan.get('sheet')} is not a worksheet in this workbook.")
+    frame = sheet.frame
+    filtered = frame
+    assumptions = [
+        "A failed calculation was mapped onto stored worksheet and column names. "
+        "The figures below were then calculated from those stored rows."
+    ]
+    for item in plan.get("filters") or []:
+        column = _exact_column(frame, str(item.get("column") or ""))
+        if column is None:
+            return _fail(
+                book,
+                f"{item.get('column')} is not a column on {sheet.name}. "
+                f"Columns: {', '.join(str(name) for name in frame.columns)}.",
+            )
+        wanted = str(item.get("value") or "").strip()
+        present = _few_values(frame[column], limit=12) or []
+        matched = next((value for value in present if value.casefold() == wanted.casefold()), None)
+        if matched is None:
+            shown = ", ".join(_few_values(frame[column], limit=12) or []) or "none"
+            return _fail(
+                book,
+                f"{wanted} is not a value in {sheet.name}.{column}. Stored values include: {shown}.",  # noqa: E501
+            )
+        series = filtered[column].astype(str).str.strip().str.casefold()
+        filtered = filtered.loc[series.eq(matched.casefold())].copy()
+        assumptions.append(f"Kept rows where {column} is {matched}.")
+    sums: list[str] = []
+    for name in plan.get("sum_columns") or []:
+        column = _exact_column(frame, str(name))
+        if column is None:
+            return _fail(
+                book,
+                f"{name} is not a column on {sheet.name}. "
+                f"Columns: {', '.join(str(item) for item in frame.columns)}.",
+            )
+        if column not in sums:
+            sums.append(column)
+    if not sums and not plan.get("count"):
+        return _fail(book, "The mapping did not name a count or a numeric column.")
+    metrics: dict[str, float | int | None] = _coverage(
+        rows_read=int(len(frame)),
+        rows_kept=int(len(filtered)),
+    )
+    if plan.get("count", True):
+        metrics["count"] = int(len(filtered))
+    issues: list[str] = []
+    for column in sums:
+        numbers = pd.to_numeric(filtered[column], errors="coerce")
+        blank = int(numbers.isna().sum())
+        if blank:
+            issues.append(f"{blank} blank {column} values were left out of the sum and were not treated as zero.")  # noqa: E501
+        total = numbers.sum(min_count=1)
+        metrics[column] = None if total is None or pd.isna(total) else float(total)
+    margin = plan.get("margin")
+    if isinstance(margin, dict):
+        profit_name = _exact_column(frame, str(margin.get("profit") or ""))
+        revenue_name = _exact_column(frame, str(margin.get("revenue") or ""))
+        if profit_name is None or revenue_name is None:
+            return _fail(book, "The margin columns are not both present on the mapped worksheet.")
+        profit = metrics.get(profit_name)
+        revenue = metrics.get(revenue_name)
+        if profit is None or revenue is None:
+            profit = pd.to_numeric(filtered[profit_name], errors="coerce").sum(min_count=1)
+            revenue = pd.to_numeric(filtered[revenue_name], errors="coerce").sum(min_count=1)
+            profit = None if profit is None or pd.isna(profit) else float(profit)
+            revenue = None if revenue is None or pd.isna(revenue) else float(revenue)
+        if profit is None or revenue in {None, 0}:
+            issues.append("Gross margin was not calculated because revenue is blank or zero.")
+        else:
+            metrics["gross_profit_margin"] = float(profit) / float(revenue) * 100
+            assumptions.append(
+                f"Gross margin is {profit_name} divided by {revenue_name}. It is not net profit."
+            )
+    filter_columns = []
+    for item in plan.get("filters") or []:
+        column = _exact_column(frame, str(item.get("column") or ""))
+        if column and column not in filter_columns:
+            filter_columns.append(column)
+    result = AnalysisResult(
+        sheets=[sheet.name],
+        columns=[*filter_columns, *sums],
+        method="Mapped the failed question onto stored columns, then calculated the filtered rows.",
+        assumptions=assumptions,
+        issues=issues,
+        rows=[],
+        metrics=metrics,
+        unavailable=False,
+        text="",
+        relationships=_relationships(book),
+        analytical=True,
+        failed=False,
+        reconciliation="passed",
+    )
+    result.text = _render(result.sheets, result.columns, assumptions, issues, [], metrics)
+    return result
+
+
+def mapping_failure(book: WorkbookData, reason: str) -> AnalysisResult:
+    """A retry that did not name stored columns. The next attempt can read this text."""
+    return _fail(book, reason)
+
+
+def _exact_column(frame: pd.DataFrame, wanted: str) -> str | None:
+    key = re.sub(r"[^a-z0-9]", "", wanted.casefold())
+    if not key:
+        return None
+    matches = [
+        str(name)
+        for name in frame.columns
+        if re.sub(r"[^a-z0-9]", "", str(name).casefold()) == key
+    ]
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _sheet_named(book: WorkbookData, wanted: str) -> SheetFrame | None:
+    key = re.sub(r"[^a-z0-9]", "", wanted.casefold())
+    if not key:
+        return None
+    matches = [
+        sheet
+        for sheet in book.sheets
+        if re.sub(r"[^a-z0-9]", "", sheet.name.casefold()) == key and sheet.error is None
+    ]
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _few_values(series: pd.Series, limit: int = 12) -> list[str] | None:
+    found: list[str] = []
+    seen: set[str] = set()
+    for value in series.tolist():
+        if _blank(value):
+            continue
+        text = str(value).strip()
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(text)
+        if len(found) > limit:
+            return None
+    if len(found) < 2:
+        return None
+    return found

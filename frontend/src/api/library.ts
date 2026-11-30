@@ -46,6 +46,7 @@ export interface LibraryDocument {
   excerpt: string;
   created_at: string;
   ingestion?: ExcelIngestion | null;
+  intelligence_status?: string;
 }
 
 export interface LibraryExcerpt {
@@ -129,6 +130,99 @@ export interface ExcelKnowledge {
     created_at: string;
   }[];
   updated_at: string;
+  file_bytes?: number;
+  uploaded_at?: string;
+  uploaded_by?: string;
+  embedding_model?: string;
+  chunk_count?: number;
+  embedded_count?: number;
+  persisted_count?: number;
+  column_count?: number;
+  sheet_count?: number;
+  processing_status?: string;
+  warnings?: string[];
+}
+
+export interface SheetColumn {
+  name: string;
+  position: number;
+  dtype: string;
+  non_null: number;
+  missing: number;
+  unique: number;
+  samples: unknown[];
+  description: string;
+  warnings: string[];
+}
+
+export interface SheetPage {
+  sheet: string;
+  total: number;
+  page: number;
+  page_size: number;
+  columns: SheetColumn[];
+  rows: { excel_row: number; values: Record<string, unknown> }[];
+}
+
+export interface WorkbookAnalysis {
+  version_number: number;
+  narrative: string;
+  facts: {
+    kind: string;
+    sheet: string;
+    column: string;
+    detail?: string;
+    minimum?: number | string | null;
+    maximum?: number | string | null;
+    average?: number | null;
+    total?: number | null;
+    outlier_count?: number;
+  }[];
+  relationships: ExcelKnowledge["relationships"];
+}
+
+export interface WorkbookIndex {
+  embedding_model: string;
+  version_number: number;
+  generated: number;
+  persisted: number;
+  embedded: number;
+  pending: number;
+  failed: number;
+  status: string;
+  missing_regions: string[];
+  total: number;
+  page: number;
+  page_size: number;
+  chunks: {
+    chunk_index: number;
+    sheet: string;
+    kind: string;
+    rows: string;
+    embedded: boolean;
+    content: string;
+  }[];
+  coverage: { sheet: string; chunks: number; embedded: number; row_ranges: string[] }[];
+}
+
+export interface WorkbookValidation {
+  status: string;
+  version_number: number;
+  embedding_model: string;
+  worksheets_in_file: number;
+  worksheets_in_profile: number;
+  rows_in_file: number;
+  rows_in_profile: number;
+  columns_in_file: number;
+  columns_in_profile: number;
+  chunks_generated: number;
+  chunks_persisted: number;
+  chunks_embedded: number;
+  chunks_failed: number;
+  chunks_pending: number;
+  missing_regions: string[];
+  failed_sheets: string[];
+  warnings: string[];
 }
 
 export async function loadWorkbookKnowledge(documentId: string): Promise<ExcelKnowledge> {
@@ -191,6 +285,72 @@ export async function updateWorkbookRule(
     throw new Error(await errorMessage(response, "That business rule could not be updated"));
   }
   return (await response.json()) as ExcelKnowledge;
+}
+
+export async function loadSheetRows(
+  documentId: string,
+  sheet: string,
+  page: number,
+  pageSize: number,
+  query: string,
+  sort: string,
+  order: string,
+  column: string,
+  value: string,
+): Promise<SheetPage> {
+  const params = new URLSearchParams({
+    sheet,
+    page: String(page),
+    page_size: String(pageSize),
+    q: query,
+    order,
+  });
+  if (sort) {
+    params.set("sort", sort);
+  }
+  if (column && value) {
+    params.set("column", column);
+    params.set("value", value);
+  }
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/knowledge/rows?${params}`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "Worksheet rows could not be loaded"));
+  }
+  return (await response.json()) as SheetPage;
+}
+
+export async function loadWorkbookAnalysis(documentId: string, interpret: boolean): Promise<WorkbookAnalysis> {
+  const response = await fetch(
+    `${apiBase}/api/v1/library/${documentId}/knowledge/analysis?interpret=${interpret ? "true" : "false"}`,
+    { headers: authHeaders() },
+  );
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "Workbook analysis could not be loaded"));
+  }
+  return (await response.json()) as WorkbookAnalysis;
+}
+
+export async function loadWorkbookIndex(documentId: string, page: number): Promise<WorkbookIndex> {
+  const response = await fetch(
+    `${apiBase}/api/v1/library/${documentId}/knowledge/index?page=${page}&page_size=20`,
+    { headers: authHeaders() },
+  );
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "The vector index could not be loaded"));
+  }
+  return (await response.json()) as WorkbookIndex;
+}
+
+export async function loadWorkbookValidation(documentId: string): Promise<WorkbookValidation> {
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/knowledge/validation`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "Workbook validation could not be loaded"));
+  }
+  return (await response.json()) as WorkbookValidation;
 }
 
 export async function loadLibrary(space?: string): Promise<LibraryDocument[]> {

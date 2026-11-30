@@ -11,8 +11,9 @@ import pytest
 import structlog
 from openpyxl import Workbook
 
-from app.documents.excel_analysis import _date_window, analyse_book, analyse_workbook
+from app.documents.excel_analysis import _best_sheet, _date_window, analyse_book, analyse_workbook
 from app.documents.excel_book import ingest_excel, read_workbook, select_excel_chunks
+from app.documents.excel_intelligence import discover_links
 from app.documents.excel_records import prefers_existing_calculation, retrieve_records
 from app.documents.extract import extract_upload
 from app.models.upload import UploadedDocument
@@ -801,7 +802,13 @@ COVERAGE_BODY = (
 )
 
 
-def test_last_90_days_matches_the_written_september_range(workbook_bytes: bytes) -> None:
+def test_last_90_days_matches_the_written_september_range(
+    workbook_bytes: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def frozen_today(cls, tz=None):  # noqa: ANN001
+        return pd.Timestamp("2026-11-29")
+
+    monkeypatch.setattr(pd.Timestamp, "today", classmethod(frozen_today))
     book = read_workbook(FIXTURE.name, workbook_bytes)
     relative = analyse_book(book, COVERAGE_BODY + "the last 90 days.")
     written = analyse_book(
@@ -932,6 +939,72 @@ def test_sales_reps_are_aggregated_before_the_hr_join(workbook_bytes: bytes) -> 
     assert result.reconciliation == "passed"
 
 
+MULTI_QUESTION = (
+    "Analyse completed sales from January 1 to November 29, 2026.\n"
+    "Aggregate sales by Sales_Rep_ID and Product_ID.\n"
+    "Calculate completed transaction count, quantity sold, net revenue and gross profit.\n"
+    "Join the aggregated sales results with HR using Sales_Rep_ID and Employee_ID.\n"
+    "Join the aggregated sales results with Products using Product_ID and Product_ID.\n"
+    "Show employee name, employment status, product name, category and preferred supplier.\n"
+    "Rank the combinations by revenue and identify the highest-revenue and lowest-revenue "
+    "combination.\n"
+    "Do not exclude historical sales because an employee is Resigned or On Leave.\n"
+    "Do not count Returned or Cancelled transactions.\n"
+    "Every completed sales row in this date window must remain inside the totals."
+)
+
+
+def test_rep_and_product_groups_keep_every_filtered_sale(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    sales = book.frame("Sales")
+    hr = book.frame("HR")
+    products = book.frame("Products")
+    assert sales is not None and hr is not None and products is not None
+    result = analyse_book(book, MULTI_QUESTION)
+    status = sales["Transaction_Status"].astype(str).str.strip().str.casefold()
+    kept = sales[status.eq("completed")].copy()
+    parsed = pd.to_datetime(kept["Sale_Date"], errors="coerce")
+    parsed = parsed.fillna(pd.to_datetime(kept["Sale_Date"], errors="coerce", dayfirst=True))
+    kept = kept[(parsed >= "2026-01-01") & (parsed < "2026-11-30")]
+    grouped = kept.groupby(["Sales_Rep_ID", "Product_ID"], dropna=False)
+    assert result.failed is False
+    assert result.sheets == ["Sales", "HR", "Products"]
+    assert result.metrics["rows_read"] == len(sales)
+    assert result.metrics["rows_kept"] == len(kept)
+    assert result.metrics["transaction_count"] == len(kept)
+    assert result.metrics["rows"] == grouped.ngroups
+    assert result.metrics["rows"] < len(kept)
+    assert len(result.rows) == grouped.ngroups
+    assert result.metrics["revenue"] == pytest.approx(float(kept["Net_Revenue_SAR"].sum()))
+    assert sum(float(row["revenue"]) for row in result.rows) == pytest.approx(
+        float(kept["Net_Revenue_SAR"].sum())
+    )
+    assert sum(int(row["transaction_count"]) for row in result.rows) == len(kept)
+    employees = hr.set_index("Employee_ID")
+    catalogue = products.set_index("Product_ID")
+    for row in result.rows:
+        part = grouped.get_group((row["Sales_Rep_ID"], row["Product_ID"]))
+        assert row["revenue"] == pytest.approx(float(part["Net_Revenue_SAR"].sum()))
+        assert row["gross_profit"] == pytest.approx(float(part["Gross_Profit_SAR"].sum()))
+        assert row["quantity_sold"] == pytest.approx(float(part["Quantity"].sum()))
+        assert row["transaction_count"] == len(part)
+        employee = employees.loc[row["Sales_Rep_ID"]]
+        product = catalogue.loc[row["Product_ID"]]
+        assert row["Employee_Name"] == employee["Employee_Name"]
+        assert row["Employment_Status"] == employee["Employment_Status"]
+        assert row["Product_Name"] == product["Product_Name"]
+        assert row["Category"] == product["Category"]
+        assert row["Preferred_Supplier"] == product["Preferred_Supplier"]
+    inactive = [
+        row for row in result.rows if row["Employment_Status"] in {"Resigned", "On Leave"}
+    ]
+    assert inactive
+    assert sum(float(row["revenue"]) for row in inactive) > 0
+    assert "every group" in result.text.lower()
+    assert "highest and lowest only" in result.text
+    assert result.reconciliation == "passed"
+
+
 PROCUREMENT_QUESTION = (
     "Perform a procurement reconciliation using all 180 records in the Procurement worksheet.\n\n"
     "Calculate:\n\n"
@@ -989,3 +1062,215 @@ def test_procurement_reconciliation_uses_every_purchase_order(workbook_bytes: by
     assert "multiplied by Unit_Cost_SAR on every row." in result.text
     assert "Cancelled orders excluded from outstanding commitments" in result.text
     assert result.metrics["po_value"] == pytest.approx(float(orders["PO_Value_SAR"].sum()))
+
+
+CATALOG_QUESTION = (
+    "Identify every worksheet in this workbook. For each worksheet, report the number of "
+    "populated data rows excluding the header, number of columns, column names, and the "
+    "primary business purpose of the sheet. Calculate the total number of populated data "
+    "rows across all worksheets. Identify hidden worksheets, if any. Do not omit small "
+    "worksheets."
+)
+
+RELATIONSHIP_QUESTION = (
+    "Build a relationship map across all nine worksheets. Identify which columns can be "
+    "used to connect the worksheets, what each relationship represents, and whether the "
+    "relationship is one-to-one, one-to-many, or many-to-many. Distinguish verified "
+    "relationships from assumptions. Identify any relationships that cannot safely be "
+    "joined without additional checks."
+)
+
+
+def test_worksheet_census_includes_every_sheet(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    result = analyse_book(book, CATALOG_QUESTION)
+    total = sum(0 if sheet.frame is None else len(sheet.frame) for sheet in book.sheets)
+    hidden = [sheet.name for sheet in book.sheets if sheet.state != "visible"]
+    assert result.failed is False
+    assert result.sheets == book.names()
+    assert result.metrics["rows"] == total
+    assert "Analytical execution failed" not in result.text
+    for sheet in book.sheets:
+        frame = sheet.frame
+        columns = [] if frame is None else [str(name) for name in frame.columns]
+        assert f"{sheet.name}: visibility=" in result.text
+        assert f"populated_rows={0 if frame is None else len(frame)}" in result.text
+        assert f"columns={len(columns)}" in result.text
+        for name in columns:
+            assert name in result.text
+    assert f"Total populated data rows across all worksheets: {total}." in result.text
+    if hidden:
+        assert "Hidden worksheets: " + ", ".join(hidden) in result.text
+    else:
+        assert "Hidden worksheets: none." in result.text
+
+
+def test_a_column_named_sheet_does_not_match_the_word_worksheet(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    assert _best_sheet(book, "Identify every worksheet in this workbook.") is None
+
+
+def test_relationship_map_keeps_unsafe_links_out_of_the_join(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    result = analyse_book(book, RELATIONSHIP_QUESTION)
+    links = discover_links(book)
+    verified = [link for link in links if link.approved]
+    unsafe = [link for link in links if not link.approved]
+    assert result.failed is False
+    assert "Analytical execution failed" not in result.text
+    assert "No approved relationship" not in result.text
+    assert verified and unsafe
+    for link in verified:
+        assert (
+            f"verified: {link.source_sheet}.{link.source_column} -> "
+            f"{link.target_sheet}.{link.target_column}"
+        ) in result.text
+        assert "can be joined" in result.text
+    for link in unsafe:
+        assert (
+            f"assumption: {link.source_sheet}.{link.source_column} -> "
+            f"{link.target_sheet}.{link.target_column}"
+        ) in result.text
+        assert "cannot safely be joined" in result.text
+    assert result.metrics["rows"] == len(links)
+    assert result.metrics["groups"] == len(verified)
+    for sheet in book.sheets:
+        assert sheet.name in result.text
+
+
+def test_branch_targets_are_not_treated_as_stock_shortfalls(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    question = (
+        "Compare actual completed sales against monthly targets for every branch "
+        "from January through November 2026. Provide every branch-month combination, "
+        "including actual revenue, target, variance and achievement percentage. "
+        "Identify combinations above or below target."
+    )
+    result = analyse_book(book, question)
+    sales = book.frame("Sales")
+    assert sales is not None
+    kept = _completed_sales(sales)
+    parsed = pd.to_datetime(kept["Sale_Date"], errors="coerce")
+    parsed = parsed.fillna(pd.to_datetime(kept["Sale_Date"], errors="coerce", dayfirst=True))
+    kept = kept[(parsed >= "2026-01-01") & (parsed < "2026-11-30")]
+    targets = book.frame("Targets")
+    assert targets is not None
+    assert result.failed is False
+    assert result.sheets[:2] == ["Sales", "Targets"]
+    assert result.metrics["rows"] == len(targets)
+    assert result.metrics["rows_kept"] == len(kept)
+    assert result.metrics["actual"] == pytest.approx(float(kept["Net_Revenue_SAR"].sum()))
+    assert "Inventory" not in result.method
+
+
+def test_channel_groups_do_not_include_the_profit_column(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    question = (
+        "Analyse completed sales by Channel and Category. Calculate transaction count, "
+        "quantity, revenue, gross profit, average selling price and gross profit margin."
+    )
+    result = analyse_book(book, question)
+    sales = book.frame("Sales")
+    assert sales is not None
+    kept = _completed_sales(sales)
+    combinations = kept.groupby(["Channel", "Category"], dropna=False).ngroups
+    assert result.failed is False
+    assert result.metrics["groups"] == combinations
+    assert result.metrics["groups"] < len(kept)
+    assert "average_selling_price" in result.text
+    assert "Gross_Profit_SAR" not in result.method
+    selling_price = float(kept["Net_Revenue_SAR"].sum()) / float(kept["Quantity"].sum())
+    assert f"average_selling_price={selling_price:,.2f}" in result.text
+
+
+def test_representative_sales_are_grouped_before_the_hr_join(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    question = (
+        "Calculate sales representative productivity by grouping completed sales using "
+        "Sales_Rep_ID and joining it to HR using Employee_ID. Include Active, Resigned and "
+        "On Leave employees. Report employee name, department, employment status, transaction "
+        "count, quantity sold, revenue and gross profit."
+    )
+    result = analyse_book(book, question)
+    sales = book.frame("Sales")
+    assert sales is not None
+    kept = _completed_sales(sales)
+    assert result.failed is False
+    assert result.metrics["rows_read"] == len(sales)
+    assert result.metrics["rows_kept"] == len(kept)
+    assert result.metrics["rows"] == kept["Sales_Rep_ID"].nunique()
+    assert sum(float(row["revenue"]) for row in result.rows) == pytest.approx(
+        float(kept["Net_Revenue_SAR"].sum())
+    )
+    assert sum(int(row["transaction_count"]) for row in result.rows) == len(kept)
+    assert "Every Sales_Rep_ID matched an employee." in result.text
+
+
+def test_procurement_warehouse_breakdown_keeps_every_order(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    question = (
+        "Analyse the Procurement worksheet. Report total purchase order value, ordered quantity, "
+        "received quantity and outstanding quantity, broken down by PO_Status and "
+        "Delivery_Warehouse. Exclude Cancelled orders from expected future receipts."
+    )
+    result = analyse_book(book, question)
+    orders = book.frame("Procurement")
+    assert orders is not None
+    assert result.failed is False
+    assert result.metrics["rows_read"] == len(orders)
+    assert f"Warehouse breakdown orders: {len(orders)}." in result.text
+    assert result.metrics["po_value"] == pytest.approx(float(orders["PO_Value_SAR"].sum()))
+    products = book.frame("Products")
+    assert products is not None
+    assert set(orders["Product_ID"].astype(str)).issubset(set(products["Product_ID"].astype(str)))
+    assert "present on Products" in result.text
+
+
+def test_budget_remaining_is_checked_against_the_stored_columns(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    question = (
+        "Explain how the workbook defines completed sales, gross profit, budget remaining, "
+        "current headcount and inventory snapshot. Identify which metrics can be calculated "
+        "directly from the available columns. Check whether the stored Budget_Remaining_SAR "
+        "values reconcile with Budget_SAR minus Actual_Expense_SAR. Do not assume gross profit "
+        "represents net profit."
+    )
+    result = analyse_book(book, question)
+    finance = book.frame("Finance")
+    assert finance is not None
+    expected = (
+        pd.to_numeric(finance["Budget_SAR"]) - pd.to_numeric(finance["Actual_Expense_SAR"])
+    )
+    stored = pd.to_numeric(finance["Budget_Remaining_SAR"])
+    assert result.failed is False
+    assert result.metrics["rows"] == len(finance)
+    if (expected - stored).abs().max() <= 0.05:
+        assert "matches budget minus actual" in result.text
+    assert "net profit" in result.text.lower()
+    assert "headcount" not in result.method.lower()
+
+
+def test_executive_report_keeps_each_calculation_separate(workbook_bytes: bytes) -> None:
+    book = read_workbook(FIXTURE.name, workbook_bytes)
+    question = (
+        "Prepare an executive report for the company covering January–November 2026. "
+        "Include overall sales performance and branch rankings, monthly target achievement, "
+        "product and channel profitability, inventory shortages and replenishment priorities, "
+        "procurement outstanding orders, departmental budget utilisation, sales representative "
+        "productivity, and data-quality risks."
+    )
+    result = analyse_book(book, question)
+    assert result.failed is False
+    for title in (
+        "Sales by branch",
+        "Monthly targets",
+        "Channel and category",
+        "Inventory",
+        "Procurement",
+        "Departments",
+        "Representatives",
+        "Data quality",
+    ):
+        assert f"Section: {title}." in result.text
+    assert "not added together" in result.text
+    assert result.metrics["rows"] == 8

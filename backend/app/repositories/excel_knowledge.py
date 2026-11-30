@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.database import SessionLocal
 from app.documents.excel_book import read_workbook
@@ -24,7 +24,26 @@ from app.models.excel_knowledge import (
     ExcelWorkbook,
     ExcelWorkbookVersion,
 )
-from app.models.upload import UploadedDocument
+from app.models.upload import DocumentChunk, UploadedDocument
+
+
+async def chunk_inventory(document_id: uuid.UUID) -> list[dict[str, Any]]:
+    """Chunk text and whether an embedding was stored. Vectors themselves stay out of this view."""
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(
+                DocumentChunk.chunk_index,
+                DocumentChunk.content,
+                func.jsonb_typeof(DocumentChunk.embedding),
+            )
+            .where(DocumentChunk.document_id == document_id)
+            .order_by(DocumentChunk.chunk_index)
+        )
+        rows = result.all()
+    return [
+        {"chunk_index": index, "content": content, "embedded": kind == "array"}
+        for index, content, kind in rows
+    ]
 
 
 async def knowledge_for(document_id: uuid.UUID) -> dict[str, Any] | None:

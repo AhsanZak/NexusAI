@@ -22,6 +22,7 @@ from app.schemas.library import (
     ExcelRelationshipUpdate,
     ExcelRuleRequest,
     ExcelRuleStatusRequest,
+    IntelligenceCorrection,
     LibraryAskRequest,
     LibraryAskResponse,
     LibraryDocument,
@@ -33,6 +34,7 @@ from app.services.library import (
     access_list,
     all_documents,
     ask_document,
+    correct_intelligence,
     documents_for,
     max_upload_bytes,
     save_upload,
@@ -107,36 +109,108 @@ async def upload_library_document(
     return match
 
 
-@router.get("/library/{document_id}/knowledge", response_model=ExcelKnowledge)
-async def workbook_knowledge(
-    document_id: uuid.UUID,
-    user: Annotated[User, Depends(current_user)],
-) -> ExcelKnowledge:
-    from pathlib import Path
-
-    from app.repositories.excel_knowledge import ensure_knowledge
-    from app.repositories.uploads import get_document
-    from app.services.library import _upload_dir, ensure_can_view
+async def _open_workbook(user: User, document_id: uuid.UUID) -> None:
+    from app.services.library import ensure_can_view
 
     try:
         await ensure_can_view(user, document_id)
     except DocumentNotFound as exc:
         _fail(status.HTTP_404_NOT_FOUND, "That document was not found", exc)
     except DocumentAccessError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="An admin has not granted this account access to that document",
-        ) from exc
-    document = await get_document(document_id)
-    if document is None:
-        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound())
-    path = _upload_dir() / Path(document.storage_name).name
-    if not path.is_file():
-        _fail(status.HTTP_404_NOT_FOUND, "The workbook file is not stored", FileNotFoundError())
-    space = await ensure_knowledge(document, path.read_bytes())
-    if space is None:
-        _fail(status.HTTP_404_NOT_FOUND, "That file is not an Excel workbook", ValueError())
+        denied = HTTPException(status.HTTP_403_FORBIDDEN, "Access was not granted")
+        raise denied from exc
+
+
+@router.get("/library/{document_id}/knowledge", response_model=ExcelKnowledge)
+async def workbook_knowledge(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> ExcelKnowledge:
+    from app.services.excel_workspace import WorkspaceNotFound, overview
+
+    await _open_workbook(user, document_id)
+    try:
+        space = await overview(document_id)
+    except WorkspaceNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That workbook is not stored", exc)
     return ExcelKnowledge.model_validate(space)
+
+
+@router.get("/library/{document_id}/knowledge/rows")
+async def workbook_rows(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+    sheet: Annotated[str, Query(min_length=1)],
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    q: Annotated[str, Query()] = "",
+    sort: Annotated[str | None, Query()] = None,
+    order: Annotated[str, Query()] = "asc",
+    column: Annotated[str | None, Query()] = None,
+    value: Annotated[str | None, Query()] = None,
+) -> dict[str, object]:
+    from app.services.excel_workspace import WorkspaceNotFound, sheet_page
+
+    await _open_workbook(user, document_id)
+    try:
+        return await sheet_page(
+            document_id,
+            sheet,
+            page=page,
+            page_size=page_size,
+            query=q,
+            sort=sort,
+            descending=order == "desc",
+            column_filter=column,
+            filter_value=value,
+        )
+    except WorkspaceNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That worksheet was not found", exc)
+
+
+@router.get("/library/{document_id}/knowledge/analysis")
+async def workbook_analysis(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+    interpret: Annotated[bool, Query()] = False,
+) -> dict[str, object]:
+    from app.services.excel_workspace import WorkspaceNotFound, analysis
+
+    await _open_workbook(user, document_id)
+    try:
+        return await analysis(document_id, interpret)
+    except WorkspaceNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That workbook is not stored", exc)
+
+
+@router.get("/library/{document_id}/knowledge/index")
+async def workbook_index(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> dict[str, object]:
+    from app.services.excel_workspace import WorkspaceNotFound, vector_index
+
+    await _open_workbook(user, document_id)
+    try:
+        return await vector_index(document_id, page, page_size)
+    except WorkspaceNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That workbook is not stored", exc)
+
+
+@router.get("/library/{document_id}/knowledge/validation")
+async def workbook_validation(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> dict[str, object]:
+    from app.services.excel_workspace import WorkspaceNotFound, validation
+
+    await _open_workbook(user, document_id)
+    try:
+        return await validation(document_id)
+    except WorkspaceNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That workbook is not stored", exc)
 
 
 @router.patch(
@@ -223,6 +297,73 @@ async def update_workbook_rule(
     if updated is None:
         _fail(status.HTTP_404_NOT_FOUND, "That business rule was not found", ValueError())
     return ExcelKnowledge.model_validate(updated)
+
+
+@router.get("/library/{document_id}/intelligence")
+async def document_intelligence(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> dict[str, object]:
+    from app.repositories.uploads import get_document
+    from app.services.library import ensure_can_view, profile_for_view
+
+    try:
+        await ensure_can_view(user, document_id)
+    except DocumentNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", exc)
+    except DocumentAccessError as exc:
+        denied = HTTPException(status.HTTP_403_FORBIDDEN, "Access was not granted")
+        raise denied from exc
+    document = await get_document(document_id)
+    if document is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound(str(document_id)))  # noqa: E501
+    try:
+        return profile_for_view(document)
+    except DocumentNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That document profile was not found", exc)
+
+
+@router.post("/library/{document_id}/intelligence")
+async def regenerate_document_intelligence(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+    semantic: Annotated[bool, Query()] = False,
+) -> dict[str, object]:
+    from app.services.library import regenerate_intelligence
+
+    document = await _owner_document(user, document_id)
+    return await regenerate_intelligence(document, semantic=semantic)
+
+
+@router.patch("/library/{document_id}/intelligence")
+async def correct_document_intelligence(
+    document_id: uuid.UUID,
+    body: IntelligenceCorrection,
+    user: Annotated[User, Depends(current_user)],
+) -> dict[str, object]:
+    document = await _owner_document(user, document_id)
+    updated = correct_intelligence(
+        document,
+        body.section,
+        body.field,
+        body.description,
+        body.human_name,
+    )
+    orphaned = updated.get("orphaned_corrections") or []
+    if any(item.get("section") == body.section and item.get("field") == body.field for item in orphaned):  # noqa: E501
+        _fail(status.HTTP_404_NOT_FOUND, "That field is not in the current profile", ValueError())
+    return updated
+
+
+async def _owner_document(user: User, document_id: uuid.UUID):
+    from app.repositories.uploads import get_document
+
+    document = await get_document(document_id)
+    if document is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound(str(document_id)))  # noqa: E501
+    if user.role != "super_admin" and user.id != document.owner_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the owner can change this profile")
+    return document
 
 
 @router.post("/library/{document_id}/ask", response_model=LibraryAskResponse)
