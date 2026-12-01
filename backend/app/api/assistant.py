@@ -16,6 +16,7 @@ from app.schemas.assistant import AssistantAskRequest, AssistantAskResponse, Ass
 from app.schemas.authz import AccessDecisionResponse
 from app.services.access import member_can_use
 from app.services.assistant import ask_subject
+from app.services.chat_memory import exchange_vectors
 
 router = APIRouter(prefix="/assistant", tags=["assistant"])
 
@@ -77,14 +78,17 @@ async def assistant_ask(
             detail=str(exc),
         ) from exc
     answer = result.answer if result.status == "success" and result.answer else result.error_message
+    stored_answer = answer or "The model call failed."
+    vectors = await exchange_vectors(body.prompt, stored_answer)
     await add_exchange(
         user.id,
         None,
         conversation_id,
         model_name,
         body.prompt,
-        answer or "The model call failed.",
+        stored_answer,
         result.intent.name,
+        vectors=vectors,
     )
     return AssistantAskResponse(
         conversation_id=conversation_id,

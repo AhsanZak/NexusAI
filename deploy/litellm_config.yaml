@@ -1,8 +1,3 @@
-# LiteLLM proxy model list for local development.
-# The proxy is the only process that maps chat-default to a real model.
-# api_base is the GPU Ollama server. qwen3.8:27b answers the chat.
-# qwen3:8b on the same server classifies intent and is called directly.
-# bge-m3 on the same server embeds the passages.
 
 model_list:
   - model_name: chat-default

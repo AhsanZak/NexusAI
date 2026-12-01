@@ -6,7 +6,6 @@ from pathlib import Path
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# The API is often started from backend/, while the local secret file lives at the repo root.
 _ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 
 

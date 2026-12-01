@@ -15,7 +15,6 @@ from app.documents.intelligence import (
     validate_inference,
     write_profile,
 )
-from app.services.library import explanation_messages
 
 FIXTURE = Path(__file__).parent / "fixtures" / "complex_erp_rag_test_workbook.xlsx"
 
@@ -166,10 +165,6 @@ def test_tabular_text_and_calculation_context_stay_separate() -> None:
     assert profile["metadata"]["total_pages"] is None
     assert profile["schema"][0]["fields"][0]["name"] == "Code"
     assert profile["schema"][0]["fields"][0]["uncertain"] is True
-    context = "Document intelligence profile, supplementary only."
-    prompt = explanation_messages("How many rows?", "Calculated total=10.", context)[0]["content"]
-    assert "Calculated total=10." in prompt
-    assert "supplementary only" in prompt
 
 
 def test_csv_profile_counts_records_without_inventing_a_domain() -> None:

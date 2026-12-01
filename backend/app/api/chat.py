@@ -36,6 +36,7 @@ from app.schemas.chat import (
     ModelUpdateRequest,
 )
 from app.services.chat_context import title_from
+from app.services.chat_memory import select_prior
 from app.services.library import (
     DocumentAccessError,
     DocumentNotFound,
@@ -71,8 +72,7 @@ async def open_conversation(
     if row is None or row.document_id != document_id:
         raise ConversationNotFound
     stored = await messages_for(conversation_id)
-    prior = [{"role": item.role, "content": item.content} for item in stored]
-    return conversation_id, prior
+    return conversation_id, await select_prior(prompt, list(stored))
 
 
 def _options(choices: list[ModelChoice]) -> list[ModelOption]:
@@ -182,6 +182,7 @@ async def chat_history(
             intent=row.intent,
             intent_label=label_for(row.intent),
             created_at=row.created_at,
+            steps=row.steps or [],
         )
         for row in rows
     ]

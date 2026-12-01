@@ -41,7 +41,6 @@ from app.schemas.access import (
     PermissionListResponse,
 )
 
-# Applied once. Later admin deletes stay deleted.
 _DEFAULTS: dict[str, tuple[tuple[str, str], ...]] = {
     "amina@nexusai.local": (
         ("viewer", "document:world-bank"),
@@ -247,9 +246,7 @@ async def my_access(user: User, client: OpenFGAClient) -> MyAccessResponse:
         role=user.role,
         features=features,
         documents=documents,
-        assignments=[
-            _assignment(item, names) for item in grants if item.subject == subject
-        ],
+        assignments=[_assignment(item, names) for item in grants if item.subject == subject],
         guest_assignments=[
             _assignment(item, names) for item in grants if item.subject == GUEST_SUBJECT
         ],
@@ -280,9 +277,7 @@ async def _owner_upload_tuples() -> set[tuple[str, str, str]]:
     from app.services.library import upload_object
 
     documents = await list_documents()
-    return {
-        (member_subject(item.owner_id), "viewer", upload_object(item.id)) for item in documents
-    }
+    return {(member_subject(item.owner_id), "viewer", upload_object(item.id)) for item in documents}
 
 
 def _grant_response(

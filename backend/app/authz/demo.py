@@ -119,7 +119,6 @@ def object_type(object_id: str) -> str:
     return "document"
 
 
-# Direct tuples. OpenFGA is the only place that decides the checks below.
 TUPLES: tuple[tuple[str, str, str], ...] = (
     ("user:amina", "viewer", "document:world-bank"),
     ("user:luis", "viewer", "document:world-bank"),

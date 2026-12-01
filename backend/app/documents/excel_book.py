@@ -14,7 +14,8 @@ from typing import Any
 import pandas as pd  # type: ignore[import-untyped]
 
 EXCEL_MARK = "[[excel]]"
-_ROW_GROUP = 8
+_ROW_GROUP = 1
+_COLUMN_VALUES = 200
 _LONG_TEXT = 180
 
 
@@ -42,7 +43,7 @@ class WorkbookData:
 
 
 def ingest_excel(filename: str, data: bytes) -> tuple[list[str], dict[str, Any]]:
-    """Return one chunk per summary or row group, plus the ingestion report."""
+    """Return one chunk per summary, record, column and long cell, plus the ingestion report."""
     book = read_workbook(filename, data)
     chunks = build_chunks(book)
     report = ingestion_report(book, chunks)
@@ -64,6 +65,7 @@ def build_chunks(book: WorkbookData) -> list[str]:
         chunks.append(_sheet_summary(book.filename, sheet))
         if sheet.error is None and not sheet.frame.empty:
             chunks.extend(_row_chunks(book.filename, sheet))
+            chunks.extend(_column_chunks(book.filename, sheet))
             chunks.extend(_long_text_chunks(book.filename, sheet))
     return chunks
 
@@ -348,6 +350,41 @@ def _row_chunks(filename: str, sheet: SheetFrame) -> list[str]:
             lines.extend(_record_inline(record))
         chunks.append("\n".join(lines))
         start += _ROW_GROUP
+    return chunks
+
+
+def _column_chunks(filename: str, sheet: SheetFrame) -> list[str]:
+    """One chunk per column, described from every row of the worksheet and not a sample."""
+    frame = sheet.frame
+    chunks: list[str] = []
+    for position, name in enumerate(frame.columns, start=1):
+        series = frame[name]
+        blank = int(series.map(_missing).sum())
+        lines = [
+            EXCEL_MARK,
+            f"Workbook: {filename}",
+            f"Worksheet: {sheet.name}",
+            "Document type: excel-column",
+            f"Column: {name}",
+            f"Position: {position}",
+            f"Rows: {len(frame)}",
+            f"Blank cells: {blank}",
+        ]
+        numbers = _numbers(series)
+        if numbers is not None and not _identifier(str(name), series):
+            lines.append(
+                f"Numeric summary: min {_num(numbers.min())}, max {_num(numbers.max())}, "
+                f"average {_num(numbers.mean())}, sum {_num(numbers.sum())}"
+            )
+        parsed = _dates(series)
+        if parsed is not None:
+            lines.append(f"Date range: {parsed.min().date().isoformat()} to {parsed.max().date().isoformat()}")  # noqa: E501
+        counts = Counter(_plain(value) for value in series.tolist() if _present(value))
+        lines.append(f"Distinct values: {len(counts)}")
+        if 0 < len(counts) <= _COLUMN_VALUES:
+            ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            lines.append("Stored values: " + "; ".join(f"{value} ({count})" for value, count in ranked))  # noqa: E501
+        chunks.append("\n".join(lines))
     return chunks
 
 

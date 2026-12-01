@@ -2,7 +2,7 @@
 
 import uuid
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.core.database import SessionLocal
 from app.models.upload import DocumentChunk, UploadedDocument
@@ -131,3 +131,13 @@ async def chunks_for(document_id: uuid.UUID) -> list[DocumentChunk]:
             .order_by(DocumentChunk.chunk_index)
         )
         return list(result.scalars().all())
+
+
+async def count_chunks(document_id: uuid.UUID) -> int:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(func.count())
+            .select_from(DocumentChunk)
+            .where(DocumentChunk.document_id == document_id)
+        )
+        return int(result.scalar_one())

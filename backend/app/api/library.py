@@ -1,22 +1,29 @@
 """Upload a document, chat with it locally, and let an admin grant access."""
 
+import asyncio
+import json
 import uuid
+from dataclasses import dataclass
 from typing import Annotated, NoReturn
 
+import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import StreamingResponse
 
 from app.api.auth import current_user, require_super_admin
 from app.api.chat import ConversationNotFound, choice_settings, open_conversation
 from app.authz.client import OpenFGAError, get_openfga_client
 from app.authz.demo import InvalidGrant
+from app.core.config import Settings, get_settings
 from app.documents.extract import EmptyDocument, UnsupportedFile
 from app.documents.ollama_embed import EmbeddingError
-from app.intent import resolve_intent
+from app.intent import UserIntent, resolve_intent
 from app.knowledge import UnknownSpace, WrongSpaceFile, space_by_id
 from app.models.user import User
 from app.repositories.chat import add_exchange
 from app.repositories.grants import DuplicateGrantError
 from app.schemas.library import (
+    CalculationTables,
     DocumentAccess,
     ExcelKnowledge,
     ExcelRelationshipUpdate,
@@ -27,13 +34,28 @@ from app.schemas.library import (
     LibraryAskResponse,
     LibraryDocument,
     ShareRequest,
+    WorkbookNote,
+    WorkbookNoteChange,
+    WorkbookNoteList,
+    WorkbookNoteRequest,
 )
+from app.services.answer_steps import StepLog
+from app.services.chat_memory import exchange_vectors
+from app.services.excel_notes import (
+    MAX_NOTES,
+    TooManyNotes,
+    UnknownSheet,
+    create_note,
+    update_note,
+)
+from app.services.excel_notes import reindex as reindex_notes
 from app.services.library import (
     DocumentAccessError,
     DocumentNotFound,
     access_list,
     all_documents,
     ask_document,
+    calculation_tables,
     correct_intelligence,
     documents_for,
     max_upload_bytes,
@@ -42,6 +64,7 @@ from app.services.library import (
     unshare_document,
 )
 
+logger = structlog.get_logger(__name__)
 router = APIRouter(tags=["library"])
 
 
@@ -316,7 +339,11 @@ async def document_intelligence(
         raise denied from exc
     document = await get_document(document_id)
     if document is None:
-        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound(str(document_id)))  # noqa: E501
+        _fail(
+            status.HTTP_404_NOT_FOUND,
+            "That document was not found",
+            DocumentNotFound(str(document_id)),
+        )  # noqa: E501
     try:
         return profile_for_view(document)
     except DocumentNotFound as exc:
@@ -350,7 +377,9 @@ async def correct_document_intelligence(
         body.human_name,
     )
     orphaned = updated.get("orphaned_corrections") or []
-    if any(item.get("section") == body.section and item.get("field") == body.field for item in orphaned):  # noqa: E501
+    if any(
+        item.get("section") == body.section and item.get("field") == body.field for item in orphaned
+    ):  # noqa: E501
         _fail(status.HTTP_404_NOT_FOUND, "That field is not in the current profile", ValueError())
     return updated
 
@@ -360,10 +389,73 @@ async def _owner_document(user: User, document_id: uuid.UUID):
 
     document = await get_document(document_id)
     if document is None:
-        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound(str(document_id)))  # noqa: E501
+        _fail(
+            status.HTTP_404_NOT_FOUND,
+            "That document was not found",
+            DocumentNotFound(str(document_id)),
+        )  # noqa: E501
     if user.role != "super_admin" and user.id != document.owner_id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the owner can change this profile")
     return document
+
+
+@dataclass
+class _PreparedAsk:
+    model_name: str
+    settings: Settings
+    conversation_id: uuid.UUID
+    prior: list[dict[str, str]]
+    intent: UserIntent
+
+
+def _ask_failure(exc: Exception) -> HTTPException:
+    if isinstance(exc, ConversationNotFound):
+        return HTTPException(status.HTTP_404_NOT_FOUND, "That chat was not found")
+    if isinstance(exc, DocumentNotFound):
+        return HTTPException(status.HTTP_404_NOT_FOUND, "That document was not found")
+    if isinstance(exc, DocumentAccessError):
+        return HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "An admin has not granted this account access to that document",
+        )
+    if isinstance(exc, OpenFGAError):
+        return _unavailable(exc)
+    return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "The document chat failed")
+
+
+_ASK_ERRORS = (ConversationNotFound, DocumentNotFound, DocumentAccessError, OpenFGAError)
+
+
+async def _prepare_ask(user: User, document_id: uuid.UUID, body: LibraryAskRequest) -> _PreparedAsk:
+    model_name, chat_settings = await choice_settings(user, body.model_id)
+    conversation_id, prior = await open_conversation(
+        user, body.conversation_id, document_id, body.prompt
+    )
+    intent = await resolve_intent(body.prompt, prior)
+    return _PreparedAsk(model_name, chat_settings, conversation_id, prior, intent)
+
+
+async def _save_exchange(
+    user: User,
+    document_id: uuid.UUID,
+    prepared: _PreparedAsk,
+    body: LibraryAskRequest,
+    result: LibraryAskResponse,
+) -> None:
+    answer = result.answer if result.status == "success" and result.answer else result.error_message
+    stored_answer = answer or "The model call failed."
+    vectors = await exchange_vectors(body.prompt, stored_answer)
+    await add_exchange(
+        user.id,
+        document_id,
+        prepared.conversation_id,
+        prepared.model_name,
+        body.prompt,
+        stored_answer,
+        result.intent,
+        vectors=vectors,
+        steps=[step.model_dump() for step in result.steps],
+    )
 
 
 @router.post("/library/{document_id}/ask", response_model=LibraryAskResponse)
@@ -373,45 +465,206 @@ async def ask_library_document(
     user: Annotated[User, Depends(current_user)],
 ) -> LibraryAskResponse:
     try:
-        model_name, chat_settings = await choice_settings(user, body.model_id)
-        conversation_id, prior = await open_conversation(
-            user,
-            body.conversation_id,
-            document_id,
-            body.prompt,
-        )
-        intent = await resolve_intent(body.prompt, prior)
+        prepared = await _prepare_ask(user, document_id, body)
         result = await ask_document(
             user,
             document_id,
             body.prompt,
-            chat_settings,
-            prior,
-            conversation_id,
-            intent,
+            prepared.settings,
+            prepared.prior,
+            prepared.conversation_id,
+            prepared.intent,
         )
-    except ConversationNotFound as exc:
-        _fail(status.HTTP_404_NOT_FOUND, "That chat was not found", exc)
-    except DocumentNotFound as exc:
-        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", exc)
-    except DocumentAccessError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="An admin has not granted this account access to that document",
-        ) from exc
-    except OpenFGAError as exc:
-        raise _unavailable(exc) from exc
-    answer = result.answer if result.status == "success" and result.answer else result.error_message
-    await add_exchange(
-        user.id,
-        document_id,
-        conversation_id,
-        model_name,
-        body.prompt,
-        answer or "The model call failed.",
-        result.intent,
-    )
+    except _ASK_ERRORS as exc:
+        raise _ask_failure(exc) from exc
+    await _save_exchange(user, document_id, prepared, body, result)
     return result
+
+
+_running: set[asyncio.Task[None]] = set()
+
+
+@router.post("/library/{document_id}/ask/stream")
+async def ask_library_document_stream(
+    document_id: uuid.UUID,
+    body: LibraryAskRequest,
+    user: Annotated[User, Depends(current_user)],
+) -> StreamingResponse:
+    """Answer one question and report each step as it happens, one JSON object per line."""
+    try:
+        prepared = await _prepare_ask(user, document_id, body)
+    except _ASK_ERRORS as exc:
+        raise _ask_failure(exc) from exc
+    queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    log = StepLog(sink=lambda step: queue.put_nowait({"type": "step", "step": step}))
+
+    async def work() -> None:
+        try:
+            result = await ask_document(
+                user,
+                document_id,
+                body.prompt,
+                prepared.settings,
+                prepared.prior,
+                prepared.conversation_id,
+                prepared.intent,
+                log,
+            )
+            await _save_exchange(user, document_id, prepared, body, result)
+            queue.put_nowait({"type": "done", "answer": result.model_dump(mode="json")})
+        except Exception as exc:
+            failure = _ask_failure(exc)
+            if failure.status_code >= 500 and not isinstance(exc, OpenFGAError):
+                logger.exception("document_chat_stream_failed", document_id=str(document_id))
+            queue.put_nowait(
+                {"type": "error", "status": failure.status_code, "detail": failure.detail}
+            )
+
+    task = asyncio.create_task(work())
+    _running.add(task)
+    task.add_done_callback(_running.discard)
+
+    async def events():
+        while True:
+            item = await queue.get()
+            yield json.dumps(item) + "\n"
+            if item["type"] != "step":
+                return
+
+    return StreamingResponse(
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def _notes_owner(user: User, document_id: uuid.UUID):
+    from app.repositories.uploads import get_document
+
+    document = await get_document(document_id)
+    if document is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound(""))
+    if user.role != "super_admin" and user.id != document.owner_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the owner can change these notes")
+    return document
+
+
+def _note_list(notes: list[dict[str, object]], can_edit: bool) -> WorkbookNoteList:
+    return WorkbookNoteList(
+        notes=[WorkbookNote.model_validate(note) for note in notes],
+        can_edit=can_edit,
+        embedding_model=get_settings().ollama_embed_model,
+        unindexed=sum(1 for note in notes if not note["indexed"]),
+    )
+
+
+def _note_failure(exc: Exception) -> NoReturn:
+    if isinstance(exc, UnknownSheet):
+        _fail(status.HTTP_422_UNPROCESSABLE_ENTITY, f"There is no worksheet named {exc}", exc)
+    _fail(
+        status.HTTP_422_UNPROCESSABLE_ENTITY,
+        f"A workbook can hold {MAX_NOTES} notes. Delete one before adding another.",
+        exc,
+    )
+
+
+@router.get("/library/{document_id}/notes", response_model=WorkbookNoteList)
+async def workbook_notes(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> WorkbookNoteList:
+    from app.repositories.excel_knowledge import notes_for
+    from app.repositories.uploads import get_document
+
+    await _open_workbook(user, document_id)
+    notes = await notes_for(document_id)
+    if notes is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That workbook has no knowledge space", ValueError())
+    document = await get_document(document_id)
+    can_edit = document is not None and (user.role == "super_admin" or user.id == document.owner_id)
+    return _note_list(notes, can_edit)
+
+
+@router.post(
+    "/library/{document_id}/notes",
+    response_model=WorkbookNote,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_workbook_note(
+    document_id: uuid.UUID,
+    body: WorkbookNoteRequest,
+    user: Annotated[User, Depends(current_user)],
+) -> WorkbookNote:
+    await _notes_owner(user, document_id)
+    try:
+        note = await create_note(
+            document_id, body.kind, body.title.strip(), body.body.strip(), body.sheet, user.email
+        )
+    except (UnknownSheet, TooManyNotes) as exc:
+        _note_failure(exc)
+    if note is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That workbook has no knowledge space", ValueError())
+    return WorkbookNote.model_validate(note)
+
+
+@router.patch("/library/{document_id}/notes/{note_id}", response_model=WorkbookNote)
+async def change_workbook_note(
+    document_id: uuid.UUID,
+    note_id: uuid.UUID,
+    body: WorkbookNoteChange,
+    user: Annotated[User, Depends(current_user)],
+) -> WorkbookNote:
+    await _notes_owner(user, document_id)
+    changes = {
+        name: (value.strip() if isinstance(value, str) and name != "sheet" else value)
+        for name, value in body.model_dump(exclude_unset=True).items()
+    }
+    try:
+        note = await update_note(document_id, note_id, changes)
+    except UnknownSheet as exc:
+        _note_failure(exc)
+    if note is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That note was not found", ValueError())
+    return WorkbookNote.model_validate(note)
+
+
+@router.delete("/library/{document_id}/notes/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_workbook_note(
+    document_id: uuid.UUID,
+    note_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> None:
+    from app.repositories.excel_knowledge import remove_note
+
+    await _notes_owner(user, document_id)
+    if not await remove_note(document_id, note_id):
+        _fail(status.HTTP_404_NOT_FOUND, "That note was not found", ValueError())
+
+
+@router.post("/library/{document_id}/notes/reindex")
+async def reindex_workbook_notes(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> dict[str, int]:
+    await _notes_owner(user, document_id)
+    return await reindex_notes(document_id)
+
+
+@router.get("/library/{document_id}/knowledge/tables", response_model=CalculationTables)
+async def workbook_calculation_tables(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> CalculationTables:
+    from app.repositories.uploads import get_document
+
+    await _open_workbook(user, document_id)
+    document = await get_document(document_id)
+    if document is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound(""))
+    try:
+        return CalculationTables.model_validate(calculation_tables(document, get_settings()))
+    except OSError as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That workbook is not stored", exc)
 
 
 @router.get("/admin/library", response_model=list[LibraryDocument])

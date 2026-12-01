@@ -20,6 +20,7 @@ from app.documents.excel_intelligence import (
 from app.models.excel_knowledge import (
     ExcelBusinessRule,
     ExcelExecution,
+    ExcelNote,
     ExcelRelationship,
     ExcelWorkbook,
     ExcelWorkbookVersion,
@@ -165,11 +166,13 @@ async def add_business_rule(
                 statement=statement,
                 source="user",
                 confirmation_status="confirmed",
-                history=[{
-                    "at": datetime.now(UTC).isoformat(),
-                    "actor": actor,
-                    "status": "confirmed",
-                }],
+                history=[
+                    {
+                        "at": datetime.now(UTC).isoformat(),
+                        "actor": actor,
+                        "status": "confirmed",
+                    }
+                ],
             )
         )
         await session.commit()
@@ -212,6 +215,127 @@ async def confirmed_rules(document_id: uuid.UUID) -> list[tuple[str, str, str]]:
     ]
 
 
+def _note_view(note: ExcelNote) -> dict[str, Any]:
+    return {
+        "id": str(note.id),
+        "kind": note.kind,
+        "title": note.title,
+        "body": note.body,
+        "sheet": note.sheet,
+        "created_by": note.created_by,
+        "indexed": note.embedding is not None,
+        "embedding_model": note.embedding_model,
+        "created_at": note.created_at.isoformat() if note.created_at else "",
+        "updated_at": note.updated_at.isoformat() if note.updated_at else "",
+    }
+
+
+async def notes_for(
+    document_id: uuid.UUID, *, vectors: bool = False
+) -> list[dict[str, Any]] | None:
+    """Every note of this workbook, oldest first. None when the workbook has no knowledge space."""
+    async with SessionLocal() as session:
+        version = await _version(session, document_id)
+        if version is None:
+            return None
+        result = await session.execute(
+            select(ExcelNote)
+            .where(ExcelNote.workbook_id == version.workbook_id)
+            .order_by(ExcelNote.created_at)
+        )
+        notes = list(result.scalars().all())
+    views = [_note_view(note) for note in notes]
+    if vectors:
+        for view, note in zip(views, notes, strict=True):
+            view["embedding"] = note.embedding
+    return views
+
+
+async def add_note(
+    document_id: uuid.UUID,
+    kind: str,
+    title: str,
+    body: str,
+    sheet: str,
+    actor: str,
+    embedding: list[float] | None,
+    embedding_model: str | None,
+) -> dict[str, Any] | None:
+    async with SessionLocal() as session:
+        version = await _version(session, document_id)
+        if version is None:
+            return None
+        note = ExcelNote(
+            id=uuid.uuid4(),
+            workbook_id=version.workbook_id,
+            kind=kind,
+            title=title,
+            body=body,
+            sheet=sheet,
+            created_by=actor,
+            embedding=embedding,
+            embedding_model=embedding_model if embedding is not None else None,
+        )
+        session.add(note)
+        await session.commit()
+        await session.refresh(note)
+        return _note_view(note)
+
+
+async def change_note(
+    document_id: uuid.UUID,
+    note_id: uuid.UUID,
+    fields: dict[str, str],
+    embedding: list[float] | None,
+    embedding_model: str | None,
+) -> dict[str, Any] | None:
+    async with SessionLocal() as session:
+        version = await _version(session, document_id)
+        if version is None:
+            return None
+        note = await session.get(ExcelNote, note_id)
+        if note is None or note.workbook_id != version.workbook_id:
+            return None
+        for name, value in fields.items():
+            setattr(note, name, value)
+        note.embedding = embedding
+        note.embedding_model = embedding_model if embedding is not None else None
+        note.updated_at = datetime.now(UTC)
+        await session.commit()
+        await session.refresh(note)
+        return _note_view(note)
+
+
+async def remove_note(document_id: uuid.UUID, note_id: uuid.UUID) -> bool:
+    async with SessionLocal() as session:
+        version = await _version(session, document_id)
+        if version is None:
+            return False
+        note = await session.get(ExcelNote, note_id)
+        if note is None or note.workbook_id != version.workbook_id:
+            return False
+        await session.delete(note)
+        await session.commit()
+    return True
+
+
+async def save_note_vectors(
+    document_id: uuid.UUID,
+    vectors: dict[uuid.UUID, list[float]],
+    embedding_model: str,
+) -> None:
+    async with SessionLocal() as session:
+        version = await _version(session, document_id)
+        if version is None:
+            return
+        for note_id, vector in vectors.items():
+            note = await session.get(ExcelNote, note_id)
+            if note is not None and note.workbook_id == version.workbook_id:
+                note.embedding = vector
+                note.embedding_model = embedding_model
+        await session.commit()
+
+
 async def record_execution(
     document_id: uuid.UUID,
     conversation_id: uuid.UUID | None,
@@ -237,29 +361,6 @@ async def record_execution(
             )
         )
         await session.commit()
-
-
-async def latest_execution(document_id: uuid.UUID) -> dict[str, Any] | None:
-    async with SessionLocal() as session:
-        version = await _version(session, document_id)
-        if version is None:
-            return None
-        result = await session.execute(
-            select(ExcelExecution)
-            .where(ExcelExecution.version_id == version.id)
-            .order_by(ExcelExecution.created_at.desc())
-            .limit(1)
-        )
-        row = result.scalar_one_or_none()
-    if row is None:
-        return None
-    return {
-        "version_id": str(row.version_id),
-        "question": row.question,
-        "plan": row.plan,
-        "audit": row.audit,
-        "validation_status": row.validation_status,
-    }
 
 
 async def _family(session: Any, document: UploadedDocument) -> ExcelWorkbook:

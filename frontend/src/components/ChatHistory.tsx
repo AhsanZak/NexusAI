@@ -2,6 +2,7 @@ import { RobotOutlined, UserOutlined } from "@ant-design/icons";
 import { Avatar, Space, Tag, Typography } from "antd";
 
 import type { ChatTurn } from "../api/chat";
+import { AnswerSteps } from "./AnswerSteps";
 import { AnswerText } from "./AnswerText";
 
 export function ChatHistory({ messages }: { messages: ChatTurn[] }) {
@@ -37,6 +38,7 @@ export function ChatHistory({ messages }: { messages: ChatTurn[] }) {
             </Space>
             <div style={{ marginTop: 6, paddingInlineStart: 32 }}>
               <AnswerText text={message.content} />
+              {assistant ? <AnswerSteps steps={message.steps ?? []} /> : null}
             </div>
           </div>
         );

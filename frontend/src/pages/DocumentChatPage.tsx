@@ -7,13 +7,15 @@ import {
   deleteConversation,
   loadChatHistory,
   loadConversations,
+  type AnswerStep,
   type ChatConversation,
   type ChatTurn,
 } from "../api/chat";
 import { loadKnowledgeHome, type KnowledgeSpace } from "../api/knowledge";
-import { askLibrary, loadLibrary, uploadLibraryFile, type LibraryDocument } from "../api/library";
+import { askLibraryStream, loadLibrary, uploadLibraryFile, type LibraryDocument } from "../api/library";
 import { loadSession } from "../auth/session";
 import { useChatModel } from "../chat/models";
+import { LiveSteps } from "../components/AnswerSteps";
 import { ChatHistory } from "../components/ChatHistory";
 import { ConversationSidebar } from "../components/ConversationSidebar";
 import { DeviceActions } from "../components/DeviceActions";
@@ -35,6 +37,8 @@ export function DocumentChatPage() {
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [asking, setAsking] = useState(false);
+  const [liveSteps, setLiveSteps] = useState<AnswerStep[]>([]);
+  const [pending, setPending] = useState("");
 
   useEffect(() => {
     void loadKnowledgeHome()
@@ -123,8 +127,12 @@ export function DocumentChatPage() {
       return;
     }
     setAsking(true);
+    setLiveSteps([]);
+    setPending(prompt);
     try {
-      const answer = await askLibrary(selectedId, prompt, modelId, conversationId);
+      const answer = await askLibraryStream(selectedId, prompt, modelId, conversationId, (step) =>
+        setLiveSteps((current) => [...current, step]),
+      );
       setConversationId(answer.conversation_id);
       setConversations(await loadConversations(selectedId));
       setHistory(await loadChatHistory(answer.conversation_id));
@@ -293,6 +301,7 @@ export function DocumentChatPage() {
             />
             <Space className="chat-panel" direction="vertical" size="middle">
               <ChatHistory messages={history} />
+              {asking ? <LiveSteps question={pending} steps={liveSteps} /> : null}
               <div className="composer">
                 <Input.TextArea
                   rows={3}

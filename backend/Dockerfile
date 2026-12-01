@@ -11,6 +11,7 @@ COPY alembic ./alembic
 COPY tests ./tests
 
 RUN pip install --no-cache-dir ".[dev]" \
+    && pip install --no-cache-dir --no-deps pandasai==3.0.0 pandasai-litellm==0.0.1 \
     && chmod +x /app/docker-entrypoint.sh
 
 EXPOSE 8000

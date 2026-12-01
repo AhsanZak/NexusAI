@@ -22,6 +22,17 @@ class ModelUpdateRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=40)
 
 
+class AnswerStep(BaseModel):
+    """One thing that happened while an answer was prepared."""
+
+    title: str
+    detail: str = ""
+    status: str = "done"
+    code: str | None = None
+    language: str | None = None
+    duration_ms: int | None = None
+
+
 class ChatTurn(BaseModel):
     id: UUID
     role: str
@@ -30,6 +41,7 @@ class ChatTurn(BaseModel):
     intent: str | None
     intent_label: str | None
     created_at: datetime
+    steps: list[AnswerStep] = Field(default_factory=list)
 
 
 class ConversationSummary(BaseModel):

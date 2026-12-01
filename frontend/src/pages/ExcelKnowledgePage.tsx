@@ -3,7 +3,7 @@ import { Alert, Button, Card, Descriptions, Form, Input, Select, Space, Switch, 
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
-import { deleteConversation, loadChatHistory, loadConversations, type ChatConversation, type ChatTurn } from "../api/chat";
+import { deleteConversation, loadChatHistory, loadConversations, type AnswerStep, type ChatConversation, type ChatTurn } from "../api/chat";
 import {
   addWorkbookRule,
   loadSheetRows,
@@ -13,7 +13,7 @@ import {
   loadWorkbookValidation,
   updateWorkbookRelationship,
   updateWorkbookRule,
-  askLibrary,
+  askLibraryStream,
   type ExcelKnowledge,
   type SheetPage,
   type WorkbookAnalysis,
@@ -21,8 +21,10 @@ import {
   type WorkbookValidation,
 } from "../api/library";
 import { useChatModel } from "../chat/models";
+import { LiveSteps } from "../components/AnswerSteps";
 import { ChatHistory } from "../components/ChatHistory";
 import { ConversationSidebar } from "../components/ConversationSidebar";
+import { WorkbookNotes } from "../components/WorkbookNotes";
 
 function bytes(value: number | undefined): string {
   const size = value ?? 0;
@@ -174,6 +176,16 @@ export function ExcelKnowledgePage() {
                 onSave={() => void saveRule()}
                 onRelationship={(id, approved) => void changeRelationship(id, approved)}
                 onRule={(id, status) => void changeRule(id, status)}
+              />
+            ),
+          },
+          {
+            key: "notes",
+            label: "Notes & formulas",
+            children: (
+              <WorkbookNotes
+                documentId={documentId}
+                sheetNames={sheets.filter((item) => item.rows > 0).map((item) => item.name)}
               />
             ),
           },
@@ -660,6 +672,8 @@ function WorkbookChat({ documentId }: { documentId: string }) {
   const [history, setHistory] = useState<ChatTurn[]>([]);
   const [prompt, setPrompt] = useState("");
   const [asking, setAsking] = useState(false);
+  const [liveSteps, setLiveSteps] = useState<AnswerStep[]>([]);
+  const [pending, setPending] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -679,8 +693,12 @@ function WorkbookChat({ documentId }: { documentId: string }) {
       return;
     }
     setAsking(true);
+    setLiveSteps([]);
+    setPending(prompt);
     try {
-      const answer = await askLibrary(documentId, prompt, modelId, conversationId);
+      const answer = await askLibraryStream(documentId, prompt, modelId, conversationId, (step) =>
+        setLiveSteps((current) => [...current, step]),
+      );
       setConversationId(answer.conversation_id);
       setConversations(await loadConversations(documentId));
       setHistory(await loadChatHistory(answer.conversation_id));
@@ -714,8 +732,9 @@ function WorkbookChat({ documentId }: { documentId: string }) {
             }
           }}
         />
-        <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+        <Space className="chat-panel" direction="vertical" size="middle">
           <ChatHistory messages={history} />
+          {asking ? <LiveSteps question={pending} steps={liveSteps} /> : null}
           <Input.TextArea rows={3} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
           <Button type="primary" icon={<SendOutlined />} loading={asking} disabled={!prompt.trim()} onClick={() => void onAsk()}>
             Ask

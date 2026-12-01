@@ -1,8 +1,11 @@
 """Save an upload, retrieve its chunks, and chat through the Ollama GPU server."""
 
+import asyncio
 import base64
 import hashlib
 import json
+import re
+import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,22 +17,17 @@ from app.ai.gateway import LLMCallError, complete
 from app.authz.client import OpenFGAClient
 from app.authz.demo import DOCUMENT_RELATIONS, InvalidGrant, member_subject
 from app.core.config import Settings, get_settings
-from app.documents.excel_analysis import (
-    AnalysisResult,
-    Rule,
-    analyse_workbook,
-    mapping_failure,
-    parse_recovery_plan,
-    question_needs_analysis,
-    run_recovery_plan,
-    workbook_catalog,
+from app.documents.excel_book import read_workbook, select_excel_chunks
+from app.documents.excel_chat import (
+    MEMORY_TURNS,
+    WorkbookAnswer,
+    ask_workbook,
+    describe_tables,
 )
-from app.documents.excel_book import WorkbookData, read_workbook, select_excel_chunks
-from app.documents.excel_records import RecordAnswer, prefers_existing_calculation, retrieve_records
 from app.documents.extract import ExtractedDocument, extract_upload
 from app.documents.ollama_embed import EmbeddingError, embed_texts
 from app.documents.vectors import chunk_text, rank_by_vector, rank_chunks
-from app.intent import UserIntent, apply_intent, classify_intent, resolve_intent
+from app.intent import UserIntent, apply_intent, classify_intent
 from app.knowledge import infer_space, require_file
 from app.models.access_grant import AccessGrant
 from app.models.upload import DocumentChunk, UploadedDocument
@@ -37,6 +35,7 @@ from app.models.user import User
 from app.repositories.grants import delete_grant, insert_grant, list_grants, list_users_by_id
 from app.repositories.uploads import (
     chunks_for,
+    count_chunks,
     delete_document,
     get_document,
     insert_chunks,
@@ -53,7 +52,9 @@ from app.schemas.library import (
     LibraryExcerpt,
 )
 from app.services.access import create_permission, delete_permission, update_permission
+from app.services.answer_steps import StepLog
 from app.services.chat_context import append_prior
+from app.services.excel_notes import NoteSelection, select_notes
 
 log = structlog.get_logger(__name__)
 
@@ -61,12 +62,6 @@ ANALYTICS_INTENT = UserIntent(
     "analytics",
     "Structured analytics",
     "Explain the calculated figures. Do not copy excerpt rows or recalculate them.",
-    True,
-)
-RECORD_INTENT = UserIntent(
-    "record",
-    "Record lookup",
-    "Quote the original worksheet cells in full. Do not shorten a long note.",
     True,
 )
 
@@ -145,26 +140,33 @@ async def save_upload(
         _EMBEDDING,
         space_id,
     )
-    await insert_chunks(
-        document.id,
-        [
-            (index, content, vector)
-            for index, (content, vector) in enumerate(zip(pieces, vectors, strict=True))
-        ],
-    )
-    _write_excel_report(storage_name, extracted.report, embedded=len(vectors), stored=len(pieces))
-    if space_id == "excel":
-        from app.repositories.excel_knowledge import store_knowledge
+    try:
+        await insert_chunks(
+            document.id,
+            [
+                (index, content, vector)
+                for index, (content, vector) in enumerate(zip(pieces, vectors, strict=True))
+            ],
+        )
+        _write_excel_report(
+            storage_name, extracted.report, embedded=len(vectors), stored=len(pieces)
+        )
+        if space_id == "excel":
+            from app.repositories.excel_knowledge import store_knowledge
 
-        await store_knowledge(document, data)
-    _store_intelligence(document, data, extracted.text)
-    await create_permission(
-        client,
-        "member",
-        owner.id,
-        "viewer",
-        upload_object(document.id),
-    )
+            await store_knowledge(document, data)
+        _store_intelligence(document, data, extracted.text)
+        await create_permission(
+            client,
+            "member",
+            owner.id,
+            "viewer",
+            upload_object(document.id),
+        )
+    except Exception:
+        await delete_document(document.id)
+        _remove_stored_files(storage_name)
+        raise
     return document
 
 
@@ -298,10 +300,256 @@ async def delete_upload(user: User, document_id: uuid.UUID, client: OpenFGAClien
             await insert_grant(grant.subject, grant.user_id, grant.relation, grant.object_id)
         raise
     if storage_name:
-        folder = _upload_dir()
-        (folder / Path(storage_name).name).unlink(missing_ok=True)
-        (folder / f"{Path(storage_name).name}.excel.json").unlink(missing_ok=True)
-        (folder / f"{Path(storage_name).name}.intelligence.json").unlink(missing_ok=True)
+        _remove_stored_files(storage_name)
+
+
+async def _excel_unready(document: UploadedDocument) -> str | None:
+    """Why this workbook cannot be asked about yet, or None when every passage is stored.
+
+    Upload reads, chunks, embeds and profiles the whole workbook before the file is listed.
+    A workbook whose passages were embedded or stored only in part is not opened for chat.
+    """
+    report = _read_excel_report(document.storage_name)
+    if report is None:
+        return None
+    if report.embedded != report.stored:
+        return (
+            f"This workbook was only partly prepared: {report.embedded} of {report.stored} "
+            "passages were embedded. Upload it again before asking about it."
+        )
+    stored = await count_chunks(document.id)
+    if stored != report.stored:
+        return (
+            f"This workbook was only partly prepared: {stored} of {report.stored} passages "
+            "are stored. Upload it again before asking about it."
+        )
+    return None
+
+
+_PROSE_INTENTS = {"summary", "access", "clarify"}
+_WORKBOOK_SECONDS = 600
+
+
+def _excel_reply(
+    document: UploadedDocument,
+    conversation_id: uuid.UUID | None,
+    intent: UserIntent,
+    status: str,
+    answer: str,
+    error_message: str | None = None,
+    steps: list[dict[str, Any]] | None = None,
+) -> LibraryAskResponse:
+    return LibraryAskResponse(
+        conversation_id=conversation_id or document.id,
+        document_id=document.id,
+        intent=intent.name,
+        intent_label=intent.label,
+        filename=document.filename,
+        status=status,
+        answer=answer,
+        error_message=error_message,
+        excerpts=[],
+        steps=steps or [],
+    )
+
+
+def _notes_detail(selection: NoteSelection) -> str:
+    noun = "note" if selection.total == 1 else "notes"
+    detail = f"{len(selection.used)} of {selection.total} {noun} sent."
+    if selection.unindexed_left_out:
+        detail += f" {selection.unindexed_left_out} left out because they are not indexed."
+    if selection.unmatched_left_out:
+        how = "closest to the question" if selection.ranked else "newest"
+        detail += f" The {how} notes were chosen; {selection.unmatched_left_out} did not fit."
+    return detail
+
+
+async def _excel_answer(
+    document: UploadedDocument,
+    question: str,
+    prior: list[dict[str, str]] | None,
+    chat: Settings,
+    conversation_id: uuid.UUID | None,
+    trail: StepLog,
+) -> LibraryAskResponse:
+    from app.repositories.excel_knowledge import ensure_knowledge, record_execution
+
+    path = _upload_dir() / Path(document.storage_name).name
+    try:
+        data = path.read_bytes()
+        book = read_workbook(document.filename, data)
+    except Exception as exc:
+        log.warning(
+            "excel_chat_unreadable", document_id=str(document.id), error_type=type(exc).__name__
+        )
+        trail.add("The stored workbook could not be opened", status="failed")
+        return _excel_reply(
+            document,
+            conversation_id,
+            ANALYTICS_INTENT,
+            "error",
+            "I couldn't open the stored copy of this workbook. "
+            "Please upload it again and ask me once more.",
+            "The stored workbook could not be opened.",
+            trail.steps,
+        )
+    readable = [sheet for sheet in book.sheets if sheet.error is None and not sheet.frame.empty]
+    trail.add(
+        "Workbook opened",
+        f"{len(readable)} of {len(book.sheets)} worksheets read, "
+        f"{sum(len(sheet.frame) for sheet in readable):,} rows, from the stored file.",
+    )
+    space = await ensure_knowledge(document, data)
+    rules = [
+        f"{item['sheet']}.{item['column_name']}: {item['statement']}"
+        for item in (space or {}).get("rules", [])
+        if item["confirmation_status"] == "confirmed"
+    ]
+    selection = await select_notes(document.id, question)
+    trail.add(
+        "Rules and notes applied",
+        f"{len(rules)} confirmed rule{'s' if len(rules) != 1 else ''}. {_notes_detail(selection)}",
+    )
+    if prior:
+        sent = len(prior[-MEMORY_TURNS:])
+        trail.add(
+            "Earlier turns of this chat",
+            f"{sent} earlier message{'s' if sent != 1 else ''} sent.",
+        )
+    trail.add(
+        "Calculation started",
+        f"PandasAI writes the code with {chat.ollama_chat_model} on Ollama "
+        "and runs it over the worksheets.",
+    )
+    started = time.monotonic()
+    try:
+        found = await asyncio.wait_for(
+            asyncio.to_thread(
+                ask_workbook,
+                book,
+                question,
+                prior,
+                base_url=chat.ollama_base_url,
+                model=chat.ollama_chat_model,
+                timeout=chat.llm_timeout_seconds,
+                rules=rules,
+                notes=selection.lines(),
+                on_step=trail.from_thread,
+            ),
+            _WORKBOOK_SECONDS,
+        )
+    except TimeoutError:
+        found = WorkbookAnswer(False, error="The calculation took too long.")
+    elapsed = int((time.monotonic() - started) * 1000)
+    used = {
+        sheet: rows
+        for sheet, rows in found.sheets.items()
+        if re.search(rf"\b{re.escape(found.tables[sheet])}\b", found.code)
+    } or found.sheets
+    log.info(
+        "excel_chat",
+        document_id=str(document.id),
+        workbook=document.filename,
+        engine="pandasai",
+        ok=found.ok,
+        kind=found.kind,
+        sheets=used,
+        unread=found.unread,
+        result_rows=found.rows,
+        error=found.error,
+    )
+    if space is not None:
+        await record_execution(
+            document.id,
+            conversation_id,
+            question,
+            {"method": "pandasai", "code": found.code, "tables": found.tables},
+            {"sheets": used, "unread": found.unread, "error": found.error, "kind": found.kind},
+            "ok" if found.ok else "failed",
+        )
+    if not found.ok:
+        trail.add("Calculation failed", found.error or "", status="failed", duration_ms=elapsed)
+        message = (
+            "I couldn't calculate this from the workbook. Name the worksheet and the columns "
+            "you mean, or rephrase the question, and I will run it again over every row."
+        )
+        return _excel_reply(
+            document, conversation_id, ANALYTICS_INTENT, "error", message, message, trail.steps
+        )
+    result = (
+        f"A table of {found.rows:,} row{'s' if found.rows != 1 else ''}."
+        if found.kind == "table"
+        else f"{'Text' if found.kind == 'string' else 'The figure'} {found.text}."
+    )
+    trail.add("Result checked", result, duration_ms=elapsed)
+    body = await _excel_text(question, found, chat)
+    trail.add(
+        "Answer written",
+        "Every row of the result is shown."
+        if found.kind == "table"
+        else "The figure is copied exactly from the result.",
+    )
+    read = ", ".join(f"{sheet} ({rows:,} rows)" for sheet, rows in used.items())
+    footer = f"Read in full: {read}."
+    if found.unread:
+        footer += f" Could not be read: {', '.join(found.unread)}."
+    return _excel_reply(
+        document,
+        conversation_id,
+        ANALYTICS_INTENT,
+        "success",
+        f"{body}\n\n{footer}",
+        steps=trail.steps,
+    )
+
+
+async def _excel_text(question: str, found: WorkbookAnswer, chat: Settings) -> str:
+    if found.kind == "table":
+        if found.rows == 0:
+            return "No row in the workbook matches this question."
+        return f"{found.rows:,} row{'s' if found.rows != 1 else ''} match.\n\n{found.table}"
+    if found.kind == "string":
+        return found.text
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "A calculation over the whole workbook is finished. Answer the question in one "
+                f"or two plain sentences. The result is {found.text}. Copy that figure exactly, "
+                "add no other figure, and do not show reasoning.\n\nThe calculation:\n"
+                f"{found.code}"
+            ),
+        },
+        {"role": "user", "content": question},
+    ]
+    try:
+        trace = await complete(messages, source="document-chat", settings=chat, temperature=0)
+    except LLMCallError as exc:
+        trace = exc.trace
+    said = (trace.response_text or "").strip()
+    if trace.status == "success" and found.text in said:
+        return said
+    return f"The result is {found.text}."
+
+
+def calculation_tables(document: UploadedDocument, settings: Settings) -> dict[str, Any]:
+    """The tables the calculation engine reads for this stored workbook."""
+    path = _upload_dir() / Path(document.storage_name).name
+    book = read_workbook(document.filename, path.read_bytes())
+    tables, unread = describe_tables(book)
+    return {
+        "engine": "PandasAI",
+        "model": settings.ollama_chat_model,
+        "tables": tables,
+        "unread": unread,
+    }
+
+
+def _remove_stored_files(storage_name: str) -> None:
+    folder = _upload_dir()
+    (folder / Path(storage_name).name).unlink(missing_ok=True)
+    (folder / f"{Path(storage_name).name}.excel.json").unlink(missing_ok=True)
+    (folder / f"{Path(storage_name).name}.intelligence.json").unlink(missing_ok=True)
 
 
 async def ensure_can_view(user: User, document_id: uuid.UUID) -> None:
@@ -326,7 +574,9 @@ async def ask_document(
     prior: list[dict[str, str]] | None = None,
     conversation_id: uuid.UUID | None = None,
     intent: UserIntent | None = None,
+    trail: StepLog | None = None,
 ) -> LibraryAskResponse:
+    trail = trail or StepLog()
     await ensure_can_view(user, document_id)
     document = await get_document(document_id)
     if document is None:
@@ -334,101 +584,25 @@ async def ask_document(
     retrieval = get_settings()
     intent = intent or classify_intent(question, prior)
     chat = (chat_settings or retrieval).model_copy(update={"llm_timeout_seconds": 180})
-    if _is_excel(document.filename) and not prefers_existing_calculation(question):
-        record = _record_answer(document, question)
-        if record is not None:
-            return await _record_response(document, question, record, chat, conversation_id)
-    if _is_excel(document.filename) and question_needs_analysis(question):
-        intent = ANALYTICS_INTENT
-        version_note, confirmed, prior = await _excel_context(document, question, prior)
-        findings = _excel_result(document, question, prior, confirmed)
-        if findings is not None and findings.failed:
-            path = _upload_dir() / Path(document.storage_name).name
-            if path.is_file():
-                findings = await retry_failed_analysis(
-                    read_workbook(document.filename, path.read_bytes()),
-                    question,
-                    prior,
-                    findings,
-                    chat,
-                )
-        if findings is not None and version_note:
-            findings.text = version_note + findings.text
-            await _remember_execution(document, conversation_id, question, findings, version_note)
-        if findings is None or findings.failed or not findings.analytical:
-            report = (
-                findings.text
-                if findings is not None
-                else "Analytical execution failed. The stored workbook could not be opened."
+    engine = (
+        "PandasAI calculation over every row"
+        if _is_excel(document.filename)
+        and intent.needs_documents
+        and intent.name not in _PROSE_INTENTS
+        else "passage search"
+        if intent.needs_documents
+        else "a direct answer"
+    )
+    trail.add("Question understood", f"Treated as: {intent.label}. Answered by {engine}.")
+    if _is_excel(document.filename):
+        unready = await _excel_unready(document)
+        if unready is not None:
+            trail.add("The workbook is not fully prepared", unready, status="failed")
+            return _excel_reply(
+                document, conversation_id, intent, "error", unready, unready, trail.steps
             )
-            log.info(
-                "excel_analysis_source",
-                path="structured_analytics",
-                document_id=str(document.id),
-                workbook=document.filename,
-                source="complete_worksheet",
-                execution_status="failed",
-                vector_rows_used_for_calculation=False,
-            )
-            return LibraryAskResponse(
-                conversation_id=conversation_id or document.id,
-                document_id=document.id,
-                intent=intent.name,
-                intent_label=intent.label,
-                filename=document.filename,
-                status="error",
-                answer=report,
-                error_message=report,
-                excerpts=[],
-            )
-        log.info(
-            "excel_analysis_source",
-            path="structured_analytics",
-            document_id=str(document.id),
-            workbook=document.filename,
-            source="complete_worksheet",
-            sheets=findings.sheets,
-            rows_read=findings.metrics.get("rows_read"),
-            rows_kept=findings.metrics.get("rows_kept"),
-            rows_excluded=findings.metrics.get("rows_excluded"),
-            groups=findings.metrics.get("groups"),
-            finance_rows=findings.metrics.get("finance_rows"),
-            branch_filter=next(
-                (note for note in findings.assumptions if note.startswith("Limited Branch")),
-                "none",
-            ),
-            reconciliation=findings.reconciliation,
-            execution_status="ok",
-            vector_rows_used_for_calculation=False,
-        )
-        if findings.verbatim:
-            return LibraryAskResponse(
-                conversation_id=conversation_id or document.id,
-                document_id=document.id,
-                intent=intent.name,
-                intent_label=intent.label,
-                filename=document.filename,
-                status="success",
-                answer=findings.text,
-                error_message=None,
-                excerpts=[],
-            )
-        messages = explanation_messages(question, findings.text, _profile_context(document, question))  # noqa: E501
-        try:
-            trace = await complete(messages, source="document-chat", settings=chat, temperature=0)
-        except LLMCallError as exc:
-            trace = exc.trace
-        return LibraryAskResponse(
-            conversation_id=conversation_id or document.id,
-            document_id=document.id,
-            intent=intent.name,
-            intent_label=intent.label,
-            filename=document.filename,
-            status=trace.status,
-            answer=trace.response_text,
-            error_message=trace.error_message,
-            excerpts=[],
-        )
+        if intent.needs_documents and intent.name not in _PROSE_INTENTS:
+            return await _excel_answer(document, question, prior, chat, conversation_id, trail)
     if intent.needs_documents:
         stored = await _current_chunks(document, retrieval)
         excel = _is_excel(document.filename)
@@ -441,13 +615,22 @@ async def ask_document(
         else:
             ranked = await _rank(question, document, stored, retrieval)
         excerpts = _excerpts_for(document, stored, ranked, excel=excel)
+        trail.add(
+            "Passages found",
+            f"{len(excerpts)} of {len(stored)} stored passages sent to the model.",
+        )
+        context = _profile_context(document, question)
+        if excel:
+            selection = await select_notes(document.id, question)
+            if selection.used:
+                context += "\n\nNotes from the workbook owner:\n" + "\n".join(selection.lines())
+            trail.add("Notes applied", _notes_detail(selection))
         prepared = append_prior(
             _messages(
                 document,
                 excerpts,
                 question,
-                _excel_findings(document, question, prior),
-                _profile_context(document, question),
+                context,
             ),
             prior or [],
         )
@@ -469,10 +652,17 @@ async def ask_document(
             prior or [],
         )
     messages = apply_intent(prepared, intent)
+    started = time.monotonic()
     try:
         trace = await complete(messages, source="document-chat", settings=chat, temperature=0)
     except LLMCallError as exc:
         trace = exc.trace
+    trail.add(
+        "Model answered" if trace.status == "success" else "The model call failed",
+        f"{chat.ollama_chat_model} on Ollama.",
+        status="done" if trace.status == "success" else "failed",
+        duration_ms=int((time.monotonic() - started) * 1000),
+    )
     return LibraryAskResponse(
         conversation_id=conversation_id or document.id,
         document_id=document.id,
@@ -483,6 +673,7 @@ async def ask_document(
         answer=trace.response_text,
         error_message=trace.error_message,
         excerpts=excerpts,
+        steps=trail.steps,
     )
 
 
@@ -490,7 +681,6 @@ def _messages(
     document: UploadedDocument,
     excerpts: list[LibraryExcerpt],
     question: str,
-    findings: str = "",
     profile_context: str = "",
 ) -> list[dict[str, Any]]:
     body = "\n\n".join(f"Excerpt {item.chunk_index + 1}:\n{item.content}" for item in excerpts)
@@ -504,14 +694,6 @@ def _messages(
         "A worksheet listed in the workbook summary is present even when one excerpt omits it.\n\n"
         f"Document: {document.filename}\n\n{body or 'None.'}"
     )
-    if findings:
-        system += (
-            "\n\nThe analytical engine calculated these figures from every row of the stored workbook. "  # noqa: E501
-            "Retrieved excerpts are examples for context. "
-            "Do not limit a total, count, average, or group total to the rows in the excerpts. "
-            "Explain the figures and name the worksheets, columns, filters, rows read, and rows excluded.\n"  # noqa: E501
-            f"{findings}"
-        )
     if profile_context:
         system += f"\n\n{profile_context}"
     image = _image_part(document)
@@ -651,9 +833,7 @@ async def _synced_grants(client: OpenFGAClient) -> list[AccessGrant]:
 def _granted_users(grants: Sequence[AccessGrant], document_id: uuid.UUID) -> set[uuid.UUID]:
     target = upload_object(document_id)
     return {
-        grant.user_id
-        for grant in grants
-        if grant.object_id == target and grant.user_id is not None
+        grant.user_id for grant in grants if grant.object_id == target and grant.user_id is not None
     }
 
 
@@ -705,336 +885,6 @@ def _image_part(document: UploadedDocument) -> dict[str, Any] | None:
 
 def _is_excel(filename: str) -> bool:
     return Path(filename).suffix.lower() in {".xlsx", ".xls"}
-
-
-def record_messages(question: str, findings: str) -> list[dict[str, Any]]:
-    """The model may present these original rows. It does not receive excerpts."""
-    return [
-        {
-            "role": "system",
-            "content": (
-                "These rows were read from the stored workbook. "
-                "Quote every cell you use, including the full text of long notes. "
-                "Do not split measurements that belong to the same cell. "
-                "Name the worksheet and the original row number.\n\n"
-                f"{findings}"
-            ),
-        },
-        {"role": "user", "content": question},
-    ]
-
-
-def explanation_messages(
-    question: str,
-    findings: str,
-    profile_context: str = "",
-) -> list[dict[str, Any]]:
-    """The model may explain these figures. It does not receive retrieved rows."""
-    content = (
-        "Explain this completed Excel calculation in clear language. "
-        "The figures below were calculated from the complete stored worksheet. "
-        "Copy every number, branch, department, count, percentage, "
-        "purchase order identifier, and supplier name exactly. "
-        "The worksheet rows were already read; do not ask for them again. "
-        "Outstanding value is the unreceived quantity times unit cost. "
-        "Do not replace it with the sum of full purchase-order values. "
-        "Currency totals already include two decimal places and thousands separators. "
-        "Do not round them to the nearest thousand or shorten them. "
-        "Do not recompute them and do not replace them with values from memory or "
-        "from any other rows. Every result row is listed unless the calculation says "
-        "the listed rows are the highest and lowest only. In that case the totals "
-        "still include every filtered source row, and the sample is not the full "
-        "set of combinations. Do not add a row that is not listed, and do not fill "
-        "a missing row by subtracting other rows from a total. When the calculation "
-        "lists worksheets or relationships, copy every worksheet and every relationship. "
-        "Do not leave one out.\n\n"
-        f"{findings}"
-    )
-    if profile_context:
-        content += f"\n\n{profile_context}"
-    return [
-        {"role": "system", "content": content},
-        {"role": "user", "content": question},
-    ]
-
-
-def uses_model(result: AnalysisResult) -> bool:
-    """A failed calculation is returned as written. A successful one may be explained."""
-    return not (result.analytical and result.failed)
-
-
-def _record_answer(document: UploadedDocument, question: str) -> RecordAnswer | None:
-    path = _upload_dir() / Path(document.storage_name).name
-    if not path.is_file():
-        return None
-    try:
-        book = read_workbook(document.filename, path.read_bytes())
-    except Exception as exc:
-        log.warning(
-            "excel_record_failed",
-            document_id=str(document.id),
-            error_type=type(exc).__name__,
-        )
-        return RecordAnswer("The stored workbook could not be opened.", failed=True)
-    return retrieve_records(book, question)
-
-
-async def _record_response(
-    document: UploadedDocument,
-    question: str,
-    record: RecordAnswer,
-    chat: Settings,
-    conversation_id: uuid.UUID | None,
-) -> LibraryAskResponse:
-    log.info(
-        "excel_record_lookup",
-        document_id=str(document.id),
-        workbook=document.filename,
-        sheets=record.sheets,
-        rows_read=record.rows_read,
-        rows_kept=record.rows_kept,
-        execution_status="failed" if record.failed else "ok",
-        vector_rows_used_for_calculation=False,
-    )
-    if record.failed:
-        return LibraryAskResponse(
-            conversation_id=conversation_id or document.id,
-            document_id=document.id,
-            intent=RECORD_INTENT.name,
-            intent_label=RECORD_INTENT.label,
-            filename=document.filename,
-            status="error",
-            answer=record.text,
-            error_message=record.text,
-            excerpts=[],
-        )
-    try:
-        trace = await complete(
-            record_messages(question, record.text),
-            source="document-chat",
-            settings=chat,
-            temperature=0,
-        )
-    except LLMCallError as exc:
-        trace = exc.trace
-    return LibraryAskResponse(
-        conversation_id=conversation_id or document.id,
-        document_id=document.id,
-        intent=RECORD_INTENT.name,
-        intent_label=RECORD_INTENT.label,
-        filename=document.filename,
-        status=trace.status,
-        answer=trace.response_text,
-        error_message=trace.error_message,
-        excerpts=[],
-    )
-
-
-async def _excel_context(
-    document: UploadedDocument,
-    question: str,
-    prior: list[dict[str, str]] | None,
-) -> tuple[str, list[Rule], list[dict[str, str]] | None]:
-    """Load this version and its confirmed rules. A follow-up keeps that version's last plan."""
-    from app.repositories.excel_knowledge import ensure_knowledge, latest_execution
-
-    path = _upload_dir() / Path(document.storage_name).name
-    if not path.is_file():
-        return "", [], prior
-    space = await ensure_knowledge(document, path.read_bytes())
-    if space is None:
-        return "", [], prior
-    note = (
-        f"Workbook version {space['version_number']} (sha256 {space['file_hash'][:12]}).\n"
-    )
-    rules = [
-        Rule(item["sheet"], item["column_name"], item["statement"])
-        for item in space["rules"]
-        if item["confirmation_status"] == "confirmed"
-    ]
-    if _follow_up(question):
-        previous = await latest_execution(document.id)
-        if previous and str(previous.get("version_id")) == space["version_id"]:
-            prior = [
-                *(prior or []),
-                {
-                    "role": "assistant",
-                    "content": (
-                        "Previous analysis on this same workbook version: "
-                        f"{previous.get('plan')}"
-                    ),
-                },
-            ]
-    return note, rules, prior
-
-
-async def _remember_execution(
-    document: UploadedDocument,
-    conversation_id: uuid.UUID | None,
-    question: str,
-    findings: AnalysisResult,
-    version_note: str,
-) -> None:
-    from app.repositories.excel_knowledge import record_execution
-
-    audit = dict(findings.audit)
-    audit["version_note"] = version_note.strip()
-    await record_execution(
-        document.id,
-        conversation_id,
-        question,
-        {
-            "method": findings.method,
-            "sheets": findings.sheets,
-            "columns": findings.columns,
-            "assumptions": findings.assumptions,
-        },
-        audit,
-        "failed" if findings.failed else findings.reconciliation,
-    )
-
-
-def _follow_up(question: str) -> bool:
-    lowered = question.lower()
-    return any(phrase in lowered for phrase in ("there", "that branch", "that warehouse", "those reps"))  # noqa: E501
-
-
-_RECOVERY_ATTEMPTS = 3
-
-
-async def retry_failed_analysis(
-    book: WorkbookData,
-    question: str,
-    prior: list[dict[str, str]] | None,
-    findings: AnalysisResult,
-    chat: Settings,
-) -> AnalysisResult:
-    """Give the failed result back to intent analysis, then map it onto stored columns."""
-    catalog = workbook_catalog(book)
-    failure = findings
-    for attempt in range(1, _RECOVERY_ATTEMPTS + 1):
-        if not failure.failed:
-            return failure
-        history = [*(prior or []), {"role": "assistant", "content": failure.text[:1500]}]
-        try:
-            retried = await resolve_intent(question, history)
-        except Exception as exc:
-            log.warning("intent_retry_failed", error_type=type(exc).__name__, attempt=attempt)
-            retried = None
-        else:
-            log.info(
-                "intent_retry",
-                attempt=attempt,
-                intent=None if retried is None else retried.name,
-                needs_documents=None if retried is None else retried.needs_documents,
-            )
-        if retried is not None and not retried.needs_documents and not question_needs_analysis(question):  # noqa: E501
-            return failure
-        try:
-            trace = await complete(
-                _recovery_messages(question, failure.text, catalog),
-                source="excel-recovery",
-                settings=chat,
-                temperature=0,
-            )
-        except LLMCallError as exc:
-            trace = exc.trace
-        plan = parse_recovery_plan(trace.response_text or "") if trace.status == "success" else None
-        mapped = (
-            run_recovery_plan(book, plan)
-            if plan is not None
-            else mapping_failure(
-                book,
-                "The retry did not return a worksheet and columns from the stored workbook.",
-            )
-        )
-        if not mapped.failed:
-            mapped.text = (
-                f"Attempt {attempt} of {_RECOVERY_ATTEMPTS} read the failed result and "
-                "mapped the question onto stored columns. "
-                + mapped.text
-            )
-            return mapped
-        failure = mapped
-    return failure
-
-
-def _recovery_messages(question: str, failure: str, catalog: str) -> list[dict[str, str]]:
-    return [
-        {
-            "role": "system",
-            "content": (
-                "A worksheet calculation failed. Read that failed result before answering. "
-                "Use only worksheet names, column names, and values from the catalog. "
-                "When the question names one of those stored values, filter to that value. "
-                "The words entire dataset mean every remaining row, not the name of a worksheet. "
-                "Return one JSON object with keys sheet, filters, sum_columns, count, and margin. "
-                "filters is a list of objects with column and value. "
-                "margin is an object with profit and revenue, or null. "
-                "Do not calculate and do not include a total, count, or percentage."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"Question:\n{question[:2000]}\n\n"
-                f"Failed result:\n{failure[:2000]}\n\n"
-                f"Catalog:\n{catalog[:6000]}"
-            ),
-        },
-    ]
-
-
-def _excel_result(
-    document: UploadedDocument,
-    question: str,
-    prior: list[dict[str, str]] | None,
-    confirmed: list[Rule] | None = None,
-) -> AnalysisResult | None:
-    path = _upload_dir() / Path(document.storage_name).name
-    if not path.is_file():
-        return None
-    try:
-        return analyse_workbook(document.filename, path.read_bytes(), question, prior, confirmed)
-    except Exception as exc:
-        log.warning(
-            "excel_analysis_failed",
-            document_id=str(document.id),
-            error_type=type(exc).__name__,
-        )
-        return None
-
-
-def _excel_findings(
-    document: UploadedDocument,
-    question: str,
-    prior: list[dict[str, str]] | None,
-) -> str:
-    if not _is_excel(document.filename):
-        return ""
-    path = _upload_dir() / Path(document.storage_name).name
-    if not path.is_file():
-        return ""
-    try:
-        result = analyse_workbook(document.filename, path.read_bytes(), question, prior)
-    except Exception as exc:
-        log.warning(
-            "excel_analysis_failed",
-            document_id=str(document.id),
-            error_type=type(exc).__name__,
-        )
-        return ""
-    log.info(
-        "excel_analysis_source",
-        document_id=str(document.id),
-        workbook=document.filename,
-        source="stored_workbook",
-        vector_rows_used_for_calculation=False,
-        rows_read=result.metrics.get("rows_read"),
-        rows_kept=result.metrics.get("rows_kept"),
-        rows_excluded=result.metrics.get("rows_excluded"),
-    )
-    return result.text
 
 
 def _write_excel_report(
@@ -1160,7 +1010,10 @@ def correct_intelligence(
     if stored is None or stored.get("status") != "ready":
         raise DocumentNotFound(document.filename)
     path = _upload_dir() / Path(document.storage_name).name
-    if not path.is_file() or stored.get("file_hash") != hashlib.sha256(path.read_bytes()).hexdigest():  # noqa: E501
+    if (
+        not path.is_file()
+        or stored.get("file_hash") != hashlib.sha256(path.read_bytes()).hexdigest()
+    ):  # noqa: E501
         raise DocumentNotFound(document.filename)
     corrections = list(stored.get("corrections") or [])
     corrections = [

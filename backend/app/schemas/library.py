@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from app.schemas.chat import AnswerStep
+
 
 class ExcelSheetReport(BaseModel):
     name: str
@@ -77,6 +79,7 @@ class LibraryAskResponse(BaseModel):
     intent: str
     intent_label: str
     excerpts: list[LibraryExcerpt]
+    steps: list[AnswerStep] = Field(default_factory=list)
 
 
 class ExcelKnowledge(BaseModel):
@@ -138,3 +141,59 @@ class DocumentAccess(BaseModel):
     email: str
     owner: bool
     relation: str
+
+
+NOTE_KINDS = "^(formula|definition|context|metadata)$"
+
+
+class WorkbookNoteRequest(BaseModel):
+    kind: str = Field(pattern=NOTE_KINDS)
+    title: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=4000)
+    sheet: str = Field(default="", max_length=200)
+
+
+class WorkbookNoteChange(BaseModel):
+    kind: str | None = Field(default=None, pattern=NOTE_KINDS)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    body: str | None = Field(default=None, min_length=1, max_length=4000)
+    sheet: str | None = Field(default=None, max_length=200)
+
+
+class WorkbookNote(BaseModel):
+    id: str
+    kind: str
+    title: str
+    body: str
+    sheet: str
+    created_by: str
+    indexed: bool
+    embedding_model: str | None
+    created_at: str
+    updated_at: str
+
+
+class WorkbookNoteList(BaseModel):
+    notes: list[WorkbookNote]
+    can_edit: bool
+    embedding_model: str
+    unindexed: int
+
+
+class CalculationColumn(BaseModel):
+    name: str
+    dtype: str
+
+
+class CalculationTable(BaseModel):
+    sheet: str
+    table: str
+    rows: int
+    columns: list[CalculationColumn]
+
+
+class CalculationTables(BaseModel):
+    engine: str
+    model: str
+    tables: list[CalculationTable]
+    unread: list[str]

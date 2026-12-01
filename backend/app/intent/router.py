@@ -8,6 +8,8 @@ from app.intent.classify import UserIntent, classify_intent, intent_by_name, par
 
 log = structlog.get_logger(__name__)
 
+_TURN_CHARS = 150
+
 _SYSTEM = (
     "Read the latest user message first and decide what it is asking. "
     "It may be in any language. Do this before considering any document. "
@@ -47,8 +49,6 @@ async def resolve_intent(
         routed = None
     if routed is None:
         return keyword
-    # Explicit English cues stay with the keyword reading when the router
-    # picks a neighboring intent. Other languages still use the router.
     if keyword.name == "access" and routed.name != "access":
         return keyword
     if keyword.name == "summary" and routed.name != "summary":
@@ -88,7 +88,7 @@ async def _route(
             },
             "required": ["intent", "needs_documents"],
         },
-        "options": {"temperature": 0, "num_predict": 64, "num_ctx": 2048},
+        "options": {"temperature": 0, "num_predict": 64, "num_ctx": 4096},
         "messages": [
             {"role": "system", "content": _SYSTEM},
             {"role": "user", "content": _user_text(prompt, prior)},
@@ -113,8 +113,8 @@ async def _route(
 
 def _user_text(prompt: str, prior: list[dict[str, str]] | None) -> str:
     lines: list[str] = []
-    for turn in (prior or [])[-4:]:
-        content = " ".join(turn.get("content", "").split())[:400]
+    for turn in prior or []:
+        content = " ".join(turn.get("content", "").split())[:_TURN_CHARS]
         role = turn.get("role", "user")
         if content:
             lines.append(f"{role}: {content}")

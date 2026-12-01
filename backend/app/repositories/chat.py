@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select
 
@@ -102,7 +103,11 @@ async def add_exchange(
     question: str,
     answer: str,
     intent: str | None = None,
+    vectors: tuple[list[float] | None, list[float] | None] | None = None,
+    steps: list[dict[str, Any]] | None = None,
 ) -> None:
+    """Save the question and the answer. The vectors are the memory used to match later turns."""
+    question_vector, answer_vector = vectors or (None, None)
     async with SessionLocal() as session:
         conversation = await session.get(ChatConversation, conversation_id)
         session.add(
@@ -115,6 +120,7 @@ async def add_exchange(
                 role="user",
                 intent=intent,
                 content=question,
+                embedding=question_vector,
             )
         )
         session.add(
@@ -126,6 +132,8 @@ async def add_exchange(
                 model_name=model_name,
                 role="assistant",
                 content=answer,
+                embedding=answer_vector,
+                steps=steps or None,
             )
         )
         if conversation is not None:
@@ -139,6 +147,18 @@ async def messages_for(conversation_id: uuid.UUID) -> list[ChatMessage]:
         result = await session.execute(
             select(ChatMessage)
             .where(ChatMessage.conversation_id == conversation_id)
-            .order_by(ChatMessage.created_at)
+            .order_by(ChatMessage.created_at, ChatMessage.role.desc())
         )
         return list(result.scalars().all())
+
+
+async def save_message_embeddings(vectors: dict[uuid.UUID, list[float]]) -> None:
+    """Store vectors for messages that were saved before their vector existed."""
+    if not vectors:
+        return
+    async with SessionLocal() as session:
+        for message_id, vector in vectors.items():
+            row = await session.get(ChatMessage, message_id)
+            if row is not None:
+                row.embedding = vector
+        await session.commit()

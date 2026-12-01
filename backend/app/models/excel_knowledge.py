@@ -114,6 +114,29 @@ class ExcelBusinessRule(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ExcelNote(Base):
+    """A calculation, definition or piece of context the workbook owner wrote for a workbook."""
+
+    __tablename__ = "excel_notes"
+    __table_args__ = {"schema": "app"}
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
+    workbook_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("app.excel_workbooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    body: Mapped[str] = mapped_column(Text(), nullable=False)
+    sheet: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    created_by: Mapped[str] = mapped_column(String(200), nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(JSONB, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ExcelExecution(Base):
     __tablename__ = "excel_executions"
     __table_args__ = {"schema": "app"}

@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pandas as pd
 
-from app.documents.excel_analysis import analyse_book
 from app.documents.excel_book import SheetFrame, WorkbookData, build_chunks, read_workbook
 from app.documents.excel_intelligence import (
     build_manifest,
@@ -152,15 +151,3 @@ def test_worksheet_pages_keep_every_column_and_the_excel_row() -> None:
     assert incomplete["status"] == "incomplete"
     assert "Items" in incomplete["missing_regions"]
 
-
-def test_joining_sales_to_hr_does_not_multiply_rows_on_branch() -> None:
-    book = _book()
-    result = analyse_book(
-        book,
-        "Join the Sales worksheet with the HR worksheet and calculate revenue.",
-    )
-    assert result.metrics.get("rows") != 24002
-    assert "Sales_Rep_ID" in result.columns
-    assert "Employee_ID" in result.columns
-    assert result.failed is False
-    assert result.audit["rows_before_join"] == result.audit["rows_after_join"]

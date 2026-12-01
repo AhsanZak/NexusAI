@@ -2,7 +2,7 @@
 
 from typing import cast
 
-_PRIOR_MESSAGES = 16
+_PRIOR_MESSAGES = 24
 _PRIOR_CHARS = 12000
 
 

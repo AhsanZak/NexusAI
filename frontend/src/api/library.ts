@@ -1,4 +1,5 @@
 import { authHeaders } from "../auth/session";
+import type { AnswerStep } from "./chat";
 
 export interface ExcelSheetReport {
   name: string;
@@ -62,6 +63,7 @@ export interface LibraryAnswer {
   answer: string | null;
   error_message: string | null;
   excerpts: LibraryExcerpt[];
+  steps: AnswerStep[];
 }
 
 export interface DocumentAccess {
@@ -441,4 +443,154 @@ export async function revokeDocumentAccess(documentId: string, userId: string): 
   if (!response.ok) {
     throw new Error(await errorMessage(response, "Access could not be removed"));
   }
+}
+
+type StreamEvent =
+  | { type: "step"; step: AnswerStep }
+  | { type: "done"; answer: LibraryAnswer }
+  | { type: "error"; status: number; detail: string };
+
+export async function askLibraryStream(
+  documentId: string,
+  prompt: string,
+  modelId: string,
+  conversationId: string | null,
+  onStep: (step: AnswerStep) => void,
+): Promise<LibraryAnswer> {
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/ask/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ prompt, model_id: modelId, conversation_id: conversationId }),
+  });
+  if (!response.ok || !response.body) {
+    throw new Error(await errorMessage(response, "The document chat failed"));
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffered = "";
+  const finished: { answer: LibraryAnswer | null } = { answer: null };
+  const handle = (line: string) => {
+    if (!line.trim()) {
+      return;
+    }
+    const event = JSON.parse(line) as StreamEvent;
+    if (event.type === "step") {
+      onStep(event.step);
+    } else if (event.type === "done") {
+      finished.answer = event.answer;
+    } else {
+      throw new Error(event.detail || "The document chat failed");
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    buffered += decoder.decode(value, { stream: !done });
+    const lines = buffered.split("\n");
+    buffered = lines.pop() ?? "";
+    lines.forEach(handle);
+    if (done) {
+      break;
+    }
+  }
+  handle(buffered);
+  if (!finished.answer) {
+    throw new Error("The answer was cut off before it finished. Ask again.");
+  }
+  return finished.answer;
+}
+
+export interface WorkbookNote {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+  sheet: string;
+  created_by: string;
+  indexed: boolean;
+  embedding_model: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkbookNoteList {
+  notes: WorkbookNote[];
+  can_edit: boolean;
+  embedding_model: string;
+  unindexed: number;
+}
+
+export interface NoteInput {
+  kind: string;
+  title: string;
+  body: string;
+  sheet: string;
+}
+
+export interface CalculationTables {
+  engine: string;
+  model: string;
+  tables: { sheet: string; table: string; rows: number; columns: { name: string; dtype: string }[] }[];
+  unread: string[];
+}
+
+export async function loadWorkbookNotes(documentId: string): Promise<WorkbookNoteList> {
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/notes`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "The notes could not be loaded"));
+  }
+  return (await response.json()) as WorkbookNoteList;
+}
+
+export async function saveWorkbookNote(
+  documentId: string,
+  input: NoteInput,
+  noteId?: string,
+): Promise<WorkbookNote> {
+  const response = await fetch(
+    `${apiBase}/api/v1/library/${documentId}/notes${noteId ? `/${noteId}` : ""}`,
+    {
+      method: noteId ? "PATCH" : "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify(input),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "That note could not be saved"));
+  }
+  return (await response.json()) as WorkbookNote;
+}
+
+export async function deleteWorkbookNote(documentId: string, noteId: string): Promise<void> {
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/notes/${noteId}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "That note could not be deleted"));
+  }
+}
+
+export async function reindexWorkbookNotes(
+  documentId: string,
+): Promise<{ indexed: number; failed: number }> {
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/notes/reindex`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "The notes could not be indexed"));
+  }
+  return (await response.json()) as { indexed: number; failed: number };
+}
+
+export async function loadCalculationTables(documentId: string): Promise<CalculationTables> {
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/knowledge/tables`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "The calculation tables could not be loaded"));
+  }
+  return (await response.json()) as CalculationTables;
 }

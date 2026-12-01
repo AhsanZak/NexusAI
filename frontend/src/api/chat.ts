@@ -12,6 +12,15 @@ export interface ChatModelList {
   models: ChatModelOption[];
 }
 
+export interface AnswerStep {
+  title: string;
+  detail: string;
+  status: string;
+  code: string | null;
+  language: string | null;
+  duration_ms: number | null;
+}
+
 export interface ChatTurn {
   id: string;
   role: string;
@@ -20,6 +29,7 @@ export interface ChatTurn {
   intent: string | null;
   intent_label: string | null;
   created_at: string;
+  steps: AnswerStep[];
 }
 
 export interface ChatConversation {
