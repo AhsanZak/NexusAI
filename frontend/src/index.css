@@ -173,9 +173,27 @@ canvas {
 }
 
 .chat-history {
-  max-height: min(480px, 52dvh);
+  max-height: max(320px, calc(100dvh - 360px));
   overflow: auto;
+  overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+}
+
+.ant-table-wrapper .ant-table-content {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (min-width: 768px) {
+  .conversation-sidebar {
+    max-height: max(240px, calc(100dvh - 300px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .chat-page .conversation-sidebar {
+    max-height: 100%;
+  }
 }
 
 .app-main > .app-content.ant-layout-content:has(.chat-page) {

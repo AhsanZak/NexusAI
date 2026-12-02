@@ -1,11 +1,22 @@
 import { RobotOutlined, UserOutlined } from "@ant-design/icons";
 import { Avatar, Space, Tag, Typography } from "antd";
+import { useEffect, useRef } from "react";
 
 import type { ChatTurn } from "../api/chat";
 import { AnswerSteps } from "./AnswerSteps";
 import { AnswerText } from "./AnswerText";
 
 export function ChatHistory({ messages }: { messages: ChatTurn[] }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const latestId = messages.length > 0 ? messages[messages.length - 1].id : null;
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list || latestId === null) return;
+    const scroller = list.closest<HTMLElement>(".chat-thread") ?? list;
+    scroller.scrollTop = scroller.scrollHeight;
+  }, [latestId]);
+
   if (messages.length === 0) {
     return (
       <div className="chat-history">
@@ -14,7 +25,7 @@ export function ChatHistory({ messages }: { messages: ChatTurn[] }) {
     );
   }
   return (
-    <div className="chat-history">
+    <div className="chat-history" ref={listRef}>
       {messages.map((message) => {
         const assistant = message.role === "assistant";
         return (
