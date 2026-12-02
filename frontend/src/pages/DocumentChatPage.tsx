@@ -19,6 +19,7 @@ import { LiveSteps } from "../components/AnswerSteps";
 import { ChatHistory } from "../components/ChatHistory";
 import { ConversationSidebar } from "../components/ConversationSidebar";
 import { DeviceActions } from "../components/DeviceActions";
+import { PdfInsights } from "../components/PdfInsights";
 import { SpaceIcon } from "../components/SpaceIcon";
 
 export function DocumentChatPage() {
@@ -246,6 +247,9 @@ export function DocumentChatPage() {
             )}
           />
         </Card>
+      ) : null}
+      {selected?.filename.toLowerCase().endsWith(".pdf") ? (
+        <PdfInsights key={selected.id} documentId={selected.id} onChanged={() => void refresh()} />
       ) : null}
       {selected && space === "excel" ? (
         <Button style={{ marginTop: 16 }}>

@@ -594,3 +594,106 @@ export async function loadCalculationTables(documentId: string): Promise<Calcula
   }
   return (await response.json()) as CalculationTables;
 }
+
+export interface PdfPageView {
+  page: number;
+  width: number;
+  height: number;
+  rotation: number;
+  kind: "digital" | "scanned" | "graphics" | "blank";
+  route: "native" | "ocr" | "none";
+  quality: string | null;
+  characters: number;
+  images: number;
+  image_dpi: number | null;
+  source: string | null;
+  status: "ready" | "pending" | "failed";
+  error: string | null;
+  notes: string[];
+  warnings: string[];
+  tables: number;
+  blocks: number;
+}
+
+export interface PdfEnrichmentView {
+  status: string;
+  model: string;
+  provenance: string;
+  stale: boolean;
+  source_complete: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  progress: { done: number; total: number; stage: string };
+  classification: Record<string, string | null> | null;
+  sections: {
+    id: string;
+    title: string;
+    parts: { pages: number[]; summary: string | null; status: string; error: string | null }[];
+  }[];
+  glossary: { term: string; definition: string; page: number }[];
+  key_facts: { fact: string; page: number; grounded: boolean }[];
+  relationships: { subject: string; relation: string; object: string; page: number }[];
+  tables: { id: string; page: number; explanation: string | null; grounded: boolean }[];
+  errors: { item: string; error: string }[];
+  dropped: Record<string, number>;
+  index: { status: string; items: number; error: string | null };
+}
+
+export interface PdfView {
+  document_id: string;
+  filename: string;
+  can_edit: boolean;
+  running: boolean;
+  complete: boolean;
+  summary: {
+    pages: number;
+    digital: number;
+    scanned: number;
+    graphics: number;
+    blank: number;
+    tables: number;
+    images: number;
+    headings: number;
+    words: number;
+    ocr_pages: number;
+    ocr_ready: number;
+    ocr_pending: number;
+    ocr_failed: number;
+    failed_pages: number;
+    complete: boolean;
+  };
+  ocr: {
+    engine: string | null;
+    status: string;
+    error: string | null;
+    started_at: string | null;
+    finished_at: string | null;
+  };
+  index: { status: string; chunks: number; embedded: number; error: string | null };
+  metadata: Record<string, string>;
+  pages: PdfPageView[];
+  headings: { page: number; level: number; text: string; id: string }[];
+  tables: { id: string; page: number; source: string; rows: number; columns: number; preview: string[][] }[];
+  images: { page: number; id: string; width_px?: number; height_px?: number; decorative?: boolean }[];
+  enrichment: PdfEnrichmentView | null;
+}
+
+export async function loadPdfView(documentId: string): Promise<PdfView> {
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/pdf`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "The PDF details could not be loaded"));
+  }
+  return (await response.json()) as PdfView;
+}
+
+export async function processPdf(documentId: string, step: "pages" | "enrichment"): Promise<void> {
+  const response = await fetch(`${apiBase}/api/v1/library/${documentId}/pdf/process?step=${step}`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "The PDF could not be processed"));
+  }
+}

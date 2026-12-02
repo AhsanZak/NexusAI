@@ -6,6 +6,7 @@ credntials
 __pycache__/
 *.py[cod]
 .venv/
+.ocr-venv/
 *.egg-info/
 .pytest_cache/
 .mypy_cache/

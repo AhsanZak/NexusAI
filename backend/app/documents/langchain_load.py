@@ -17,7 +17,6 @@ from langchain_community.document_loaders import (  # noqa: E402
     BSHTMLLoader,
     CSVLoader,
     Docx2txtLoader,
-    PyPDFLoader,
     TextLoader,
 )
 from langchain_core.documents import Document  # noqa: E402
@@ -37,15 +36,6 @@ def temporary_upload(data: bytes, suffix: str) -> Iterator[str]:
         yield name
     finally:
         Path(name).unlink(missing_ok=True)
-
-
-def load_pdf_pages(path: str) -> tuple[list[str], str | None]:
-    """Read each PDF page with PyPDFLoader. A bad later page does not drop earlier ones."""
-    loader = PyPDFLoader(path, mode="page", extraction_mode="plain")
-    pages, error = _open(loader)
-    if not pages and error:
-        raise LoaderFailed(error)
-    return [page.page_content or "" for page in pages], error
 
 
 def load_text(path: str) -> str:

@@ -1,0 +1,833 @@
+"""PDF inspection, native structure, OCR runner, page-aware chunks, enrichment and the job."""
+
+import asyncio
+import json
+import sys
+import uuid
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pymupdf
+import pytest
+from PIL import Image, ImageDraw
+
+from app.api import library as library_api
+from app.core.config import get_settings
+from app.documents import pdf_ocr, pdf_store
+from app.documents.extract import EmptyDocument, UnsupportedFile, extract_upload
+from app.documents.pdf_inspect import inspect_document
+from app.documents.pdf_ocr import OcrPage, OcrUnavailable, run_ocr
+from app.documents.pdf_structure import (
+    PdfUnreadable,
+    apply_ocr_page,
+    build_structure,
+    fail_ocr_page,
+    headings,
+    pending_pages,
+    render_text,
+    summarize,
+    tables,
+)
+from app.documents.vectors import chunk_text
+from app.services import library, pdf_enrichment, pdf_pipeline
+
+TABLE = [
+    ["Region", "Units", "Revenue"],
+    ["North", "400", "1200.50"],
+    ["South", "850", "2300.00"],
+]
+BODY = [
+    "The company shipped 1,250 units in the period.",
+    "Revenue grew steadily across all regions this year.",
+    "Costs were controlled by the operations team.",
+]
+
+
+def _digital(pages: int = 4, table_page: int = 2) -> bytes:
+    document = pymupdf.open()
+    for number in range(1, pages + 1):
+        page = document.new_page()
+        page.insert_text((72, 30), "ACME Annual Report", fontsize=9)
+        page.insert_text((72, 780), f"Page {number}", fontsize=9)
+        page.insert_text((72, 90), f"Section {number} Overview", fontsize=20)
+        y = 130
+        for line in BODY:
+            page.insert_text((72, y), line, fontsize=11)
+            y += 16
+        if number == table_page:
+            for r, row in enumerate(TABLE):
+                for c, cell in enumerate(row):
+                    box = pymupdf.Rect(72 + c * 120, 300 + r * 24, 72 + (c + 1) * 120, 324 + r * 24)
+                    page.draw_rect(box, width=0.8)
+                    page.insert_text((box.x0 + 4, box.y0 + 16), cell, fontsize=10)
+    return document.tobytes()
+
+
+def _scan_image(text: str) -> bytes:
+    image = Image.new("RGB", (1240, 1754), "white")
+    ImageDraw.Draw(image).text((100, 100), text, fill="black")
+    buffer = BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def _mixed() -> bytes:
+    """Page 1 digital, page 2 a full-page scan with no text, page 3 blank."""
+    document = pymupdf.open()
+    first = document.new_page()
+    first.insert_text((72, 90), "Digital cover page with plenty of selectable words in it.")
+    second = document.new_page()
+    second.insert_image(second.rect, stream=_scan_image("scanned words"))
+    document.new_page()
+    return document.tobytes()
+
+
+def _scanned(pages: int) -> bytes:
+    document = pymupdf.open()
+    for number in range(pages):
+        page = document.new_page()
+        page.insert_image(page.rect, stream=_scan_image(f"scan {number}"))
+    return document.tobytes()
+
+
+# --- inspection and native structure --------------------------------------------------------
+
+
+def test_each_page_is_routed_by_what_it_really_contains() -> None:
+    pages = {page["page"]: page for page in inspect_document(pymupdf.open(stream=_mixed()))}
+    assert (pages[1]["kind"], pages[1]["route"]) == ("digital", "native")
+    assert (pages[2]["kind"], pages[2]["route"]) == ("scanned", "ocr")
+    assert (pages[3]["kind"], pages[3]["route"]) == ("blank", "none")
+    assert pages[2]["characters"] == 0
+    assert pages[2]["images"] == 1
+    assert pages[1]["width"] == pytest.approx(595, abs=2)
+    assert pages[1]["height"] == pytest.approx(842, abs=2)
+
+
+def test_native_structure_keeps_headings_tables_order_and_coordinates() -> None:
+    structure = build_structure(_digital())
+    assert summarize(structure)["complete"] is True
+    assert [item["text"] for item in headings(structure)] == [
+        f"Section {n} Overview" for n in (1, 2, 3, 4)
+    ]
+    [found] = tables(structure)
+    assert found["page"] == 2
+    assert found["rows"] == TABLE
+    for page in structure["pages"]:
+        orders = [block["order"] for block in page["blocks"]]
+        assert orders == sorted(orders)
+        tops = [
+            block["bbox"][1]
+            for block in page["blocks"]
+            if block["type"] in {"heading", "paragraph"}
+        ]
+        assert tops == sorted(tops)
+        for block in page["blocks"]:
+            x0, y0, x1, y1 = block["bbox"]
+            assert 0 <= x0 < x1 <= page["width"] + 1
+            assert 0 <= y0 < y1 <= page["height"] + 1
+
+
+def test_repeated_headers_and_page_numbers_are_kept_in_the_structure_but_not_the_text() -> None:
+    structure = build_structure(_digital())
+    types = {block["type"] for page in structure["pages"] for block in page["blocks"]}
+    assert {"header", "page_number"} <= types
+    text = render_text(structure)
+    assert "ACME Annual Report" not in text
+    assert "Page 3\n" not in text.replace("## Page 3", "")
+
+
+def _short_pdf(footers: list[str], body_number: str | None = None) -> bytes:
+    document = pymupdf.open()
+    for footer in footers:
+        page = document.new_page()
+        page.insert_text((72, 90), "A short report with enough words to count as digital text.")
+        if body_number is not None:
+            page.insert_text((72, 300), body_number)
+        page.insert_text((290, 800), footer, fontsize=9)
+    return document.tobytes()
+
+
+def test_a_page_number_is_recognised_in_a_short_document_without_repetition() -> None:
+    structure = build_structure(_short_pdf(["Page 1", "2 of 2"]))
+    kinds = [[block["type"] for block in page["blocks"]] for page in structure["pages"]]
+    assert kinds == [["paragraph", "page_number"], ["paragraph", "page_number"]]
+    text = render_text(structure)
+    assert "Page 1" not in text.replace("## Page 1", "")
+    assert "2 of 2" not in text
+
+
+def test_a_margin_number_that_is_not_this_pages_number_is_kept_as_content() -> None:
+    structure = build_structure(_short_pdf(["7", "Page 9"]))
+    text = render_text(structure)
+    assert "7" in text and "Page 9" in text
+    assert all(
+        block["type"] != "page_number" for page in structure["pages"] for block in page["blocks"]
+    )
+
+
+def test_a_bare_number_in_the_body_that_equals_the_page_number_is_kept() -> None:
+    structure = build_structure(_short_pdf(["Page 1"], body_number="1"))
+    body = [block for block in structure["pages"][0]["blocks"] if block["type"] != "page_number"]
+    assert any(block["text"].strip() == "1" for block in body)
+
+
+def test_the_rendered_text_loses_no_body_line_and_no_table_cell() -> None:
+    text = render_text(build_structure(_digital()))
+    for number in range(1, 5):
+        assert f"## Page {number}" in text
+        assert f"Section {number} Overview" in text
+    assert text.count(BODY[0]) == 4
+    for row in TABLE:
+        for cell in row:
+            assert cell in text
+
+
+def test_a_scanned_page_is_pending_and_the_text_says_so() -> None:
+    structure = build_structure(_mixed())
+    assert pending_pages(structure) == [2]
+    assert structure["pages"][1]["status"] == "pending"
+    text = render_text(structure)
+    assert "has not been recognised yet" in text
+    assert "No text on this page" in text
+    assert summarize(structure)["complete"] is False
+    assert extract_upload("scan.pdf", _scanned(2)).text.count("not been recognised") == 2
+
+
+def test_a_pdf_that_cannot_be_opened_is_refused_not_emptied() -> None:
+    with pytest.raises(PdfUnreadable):
+        build_structure(b"not a pdf")
+    with pytest.raises(UnsupportedFile):
+        extract_upload("broken.pdf", b"%PDF-1.4 broken")
+    blank = pymupdf.open()
+    blank.new_page()
+    with pytest.raises(EmptyDocument):
+        extract_upload("blank.pdf", blank.tobytes())
+
+
+# --- OCR result handling --------------------------------------------------------------------
+
+
+def test_an_ocr_page_replaces_the_pending_page_and_keeps_its_coordinates() -> None:
+    structure = build_structure(_scanned(1))
+    blocks = pdf_ocr.normalize(
+        "pp-ocr",
+        {
+            "rec_texts": ["Invoice 4471", "Total 90.00"],
+            "rec_boxes": [[100, 200, 400, 240], [100, 900, 400, 940]],
+        },
+        2.0,
+    )
+    apply_ocr_page(structure, 1, blocks, "pp-ocr", 3.2)
+    page = structure["pages"][0]
+    assert page["status"] == "ready"
+    assert page["source"] == "pp-ocr"
+    assert [block["bbox"] for block in page["blocks"]] == [
+        [50.0, 100.0, 200.0, 120.0],
+        [50.0, 450.0, 200.0, 470.0],
+    ]
+    text = render_text(structure)
+    assert "Invoice 4471" in text and "Total 90.00" in text
+    assert pending_pages(structure) == []
+
+
+def test_ocr_lines_that_follow_each_other_become_one_paragraph_in_reading_order() -> None:
+    raw = {
+        "rec_texts": ["second line of it", "A distant line", "first line of the paragraph"],
+        "rec_boxes": [[100, 250, 500, 290], [100, 900, 500, 940], [100, 200, 500, 240]],
+    }
+    blocks = pdf_ocr.normalize("pp-ocr", raw, 1.0)
+    assert [block["text"] for block in blocks] == [
+        "first line of the paragraph second line of it",
+        "A distant line",
+    ]
+    assert blocks[0]["bbox"] == [100.0, 200.0, 500.0, 290.0]
+
+
+def test_a_failed_ocr_page_stays_listed_and_is_written_into_the_text() -> None:
+    structure = build_structure(_scanned(1))
+    fail_ocr_page(structure, 1, "worker crashed")
+    assert pending_pages(structure) == [1]
+    assert "could not be read: worker crashed" in render_text(structure)
+    assert summarize(structure)["ocr_failed"] == 1
+
+
+# --- OCR runner with a stand-in worker process ---------------------------------------------
+
+FAKE_WORKER = """
+import argparse, json, sys, time
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine"); parser.add_argument("--device"); parser.add_argument("--manifest")
+args = parser.parse_args()
+pages = json.load(open(args.manifest))["pages"]
+def emit(payload):
+    sys.stdout.write("@@RESULT@@ " + json.dumps(payload) + "\\n"); sys.stdout.flush()
+print("log line that is not a result")
+emit({"event": "ready"})
+for item in pages:
+    number = item["page"]
+    if number == 2:
+        emit({"page": 2, "ok": False, "error": "engine refused this page"})
+    elif number == 3:
+        sys.stderr.write("boom"); sys.exit(3)
+    elif number == 4:
+        time.sleep(30)
+    else:
+        emit({"page": number, "ok": True, "seconds": 1.5,
+              "raw": {"rec_texts": ["page %d text" % number], "rec_boxes": [[100, 200, 400, 240]]}})
+"""
+
+
+def _ocr_settings(**changes: Any):
+    base = {
+        "pdf_ocr_engine": "pp-ocr",
+        "pdf_ocr_dpi": 144,
+        "pdf_ocr_start_timeout_seconds": 20,
+        "pdf_ocr_page_timeout_seconds": 20,
+    }
+    return get_settings().model_copy(update=base | changes)
+
+
+def _run_fake(tmp_path: Path, pages: list[int], total: int, **changes: Any) -> dict[int, OcrPage]:
+    script = tmp_path / "fake_worker.py"
+    script.write_text(FAKE_WORKER)
+    results: dict[int, OcrPage] = {}
+
+    async def collect(result: OcrPage) -> None:
+        results[result.number] = result
+
+    asyncio.run(
+        run_ocr(
+            _scanned(total), pages, _ocr_settings(**changes), collect, [sys.executable, str(script)]
+        )
+    )
+    return results
+
+
+def test_the_runner_reads_pages_ignores_log_lines_and_reports_a_page_error(tmp_path: Path) -> None:
+    results = _run_fake(tmp_path, [1, 2], 2)
+    assert results[1].blocks is not None and results[1].blocks[0]["text"] == "page 1 text"
+    assert results[1].blocks[0]["bbox"] == [50.0, 100.0, 200.0, 120.0]
+    assert results[1].seconds == 1.5
+    assert results[2].blocks is None
+    assert results[2].error == "engine refused this page"
+
+
+def test_a_worker_that_dies_fails_every_unfinished_page_with_its_stderr(tmp_path: Path) -> None:
+    results = _run_fake(tmp_path, [1, 3, 5], 5)
+    assert results[1].blocks is not None
+    assert results[3].blocks is None and results[5].blocks is None
+    assert "exit code 3" in (results[3].error or "") and "boom" in (results[3].error or "")
+    assert set(results) == {1, 3, 5}
+
+
+def test_a_worker_that_hangs_is_stopped_and_the_page_is_failed(tmp_path: Path) -> None:
+    results = _run_fake(tmp_path, [4], 4, pdf_ocr_page_timeout_seconds=1)
+    assert results[4].blocks is None
+    assert "no result within 1 seconds" in (results[4].error or "")
+
+
+def test_a_missing_ocr_environment_is_reported_not_hidden(tmp_path: Path) -> None:
+    settings = _ocr_settings(pdf_ocr_python=str(tmp_path / "missing" / "python"))
+    with pytest.raises(OcrUnavailable, match="OCR environment was not found"):
+        asyncio.run(run_ocr(_scanned(1), [1], settings, _never))
+    with pytest.raises(OcrUnavailable, match="Unknown OCR engine"):
+        asyncio.run(run_ocr(_scanned(1), [1], _ocr_settings(pdf_ocr_engine="nope"), _never))
+
+
+async def _never(_result: OcrPage) -> None:
+    raise AssertionError("no page should be reported")
+
+
+# --- page-aware chunks ----------------------------------------------------------------------
+
+
+def test_chunks_name_their_page_and_section_and_never_cross_a_page() -> None:
+    text = render_text(build_structure(_digital(pages=3)))
+    chunks = chunk_text(text, size=200)
+    assert chunks[0].startswith("[Page 1 · Section 1 Overview]\n")
+    assert any(
+        chunk.startswith("[Page 2 · Section 2 Overview]\n") and "| North |" in chunk
+        for chunk in chunks
+    )
+    for chunk in chunks:
+        label, _, body = chunk.partition("\n")
+        number = label.split()[1].rstrip("]")
+        assert f"Section {number} Overview" in chunk
+        others = {"1", "2", "3"} - {number}
+        assert not any(f"Section {other} Overview" in body for other in others)
+    assert all(len(chunk) <= 200 or "| --- |" in chunk for chunk in chunks)
+
+
+def test_a_long_page_keeps_the_section_heading_on_its_later_chunks() -> None:
+    long_page = "## Page 7\n\n### Warranty terms\n\n" + "\n\n".join(
+        f"Clause {n} " + "word " * 40 for n in range(8)
+    )
+    chunks = chunk_text(long_page, size=300)
+    assert len(chunks) > 2
+    assert all(chunk.startswith("[Page 7 · Warranty terms]\n") for chunk in chunks)
+    joined = "\n".join(chunks)
+    assert all(f"Clause {n} " in joined for n in range(8))
+
+
+def test_text_without_page_markers_is_chunked_exactly_as_before() -> None:
+    text = "\n\n".join(f"Paragraph {n} " + "word " * 30 for n in range(10))
+    chunks = chunk_text(text, size=200)
+    assert not any(chunk.startswith("[Page") for chunk in chunks)
+    assert "## Page" not in "".join(chunks)
+
+
+# --- the job: OCR, text, index, profile -----------------------------------------------------
+
+
+class _Store:
+    """Stands in for the database tables the job writes to."""
+
+    def __init__(self, tmp_path: Path, document: SimpleNamespace) -> None:
+        self.tmp_path = tmp_path
+        self.document = document
+        self.chunks: list[tuple[int, str, list[float]]] = []
+        self.extractor = ""
+        self.profiles: list[str] = []
+
+
+@pytest.fixture
+def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Store:
+    monkeypatch.setattr(pdf_store, "upload_dir", lambda: tmp_path)
+    document = SimpleNamespace(
+        id=uuid.uuid4(),
+        filename="scan.pdf",
+        storage_name="stored-scan.pdf",
+        extracted_text="",
+        created_at=None,
+    )
+    state = _Store(tmp_path, document)
+
+    async def update_text(_id: uuid.UUID, text: str, extractor: str) -> None:
+        document.extracted_text, state.extractor = text, extractor
+
+    async def replace(_id: uuid.UUID, _kind: str, rows: list[tuple[int, str, list[float]]]) -> None:
+        state.chunks = rows
+
+    async def get(_id: uuid.UUID) -> SimpleNamespace:
+        return document
+
+    async def embed(texts: list[str], **_kwargs: Any) -> list[list[float]]:
+        return [[float(len(text)), 1.0] for text in texts]
+
+    monkeypatch.setattr(pdf_pipeline, "update_document_text", update_text)
+    monkeypatch.setattr(pdf_pipeline, "replace_chunks", replace)
+    monkeypatch.setattr(pdf_pipeline, "get_document", get)
+    monkeypatch.setattr(pdf_pipeline, "embed_texts", embed)
+    return state
+
+
+def _stored(store: _Store, data: bytes) -> dict[str, Any]:
+    (store.tmp_path / store.document.storage_name).write_bytes(data)
+    structure = build_structure(data)
+    structure["index"] = {"status": "ready", "chunks": 0, "embedded": 0, "error": None}
+    pdf_store.write_sidecar(store.document.storage_name, pdf_store.STRUCTURE, structure)
+    store.document.extracted_text = render_text(structure)
+    return structure
+
+
+def _run_job(store: _Store, monkeypatch: pytest.MonkeyPatch, settings: Any) -> None:
+    script = store.tmp_path / "fake_worker.py"
+    script.write_text(FAKE_WORKER)
+
+    async def with_fake(data: bytes, pages: list[int], active: Any, on_page: Any) -> None:
+        await run_ocr(data, pages, active, on_page, [sys.executable, str(script)])
+
+    monkeypatch.setattr(pdf_pipeline, "run_ocr", with_fake)
+    refreshed = store.profiles
+    asyncio.run(
+        pdf_pipeline.process_pages(
+            store.document.id,
+            store.document.storage_name,
+            settings,
+            lambda _doc, _data, text: refreshed.append(text),
+        )
+    )
+
+
+def test_the_job_reads_every_scanned_page_then_rebuilds_the_text_and_index(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stored(store, _scanned(1))
+    _run_job(store, monkeypatch, _ocr_settings())
+    saved = pdf_store.read_sidecar(store.document.storage_name, pdf_store.STRUCTURE)
+    assert saved is not None
+    assert saved["ocr"]["status"] == "done"
+    assert saved["pages"][0]["status"] == "ready"
+    assert "page 1 text" in store.document.extracted_text
+    assert store.extractor == "pymupdf+pp-ocr"
+    assert store.chunks and store.chunks[0][1].startswith("[Page 1]")
+    assert saved["index"] == {
+        "status": "ready",
+        "chunks": len(store.chunks),
+        "embedded": len(store.chunks),
+        "error": None,
+    }
+    assert store.profiles == [store.document.extracted_text]
+
+
+def test_a_partly_failed_ocr_run_is_partial_and_names_the_page(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stored(store, _scanned(2))
+    _run_job(store, monkeypatch, _ocr_settings())
+    saved = pdf_store.read_sidecar(store.document.storage_name, pdf_store.STRUCTURE)
+    assert saved is not None
+    assert saved["ocr"]["status"] == "partial"
+    assert [page["status"] for page in saved["pages"]] == ["ready", "failed"]
+    assert saved["pages"][1]["error"] == "engine refused this page"
+    assert "could not be read: engine refused this page" in store.document.extracted_text
+    assert "page 1 text" in store.document.extracted_text
+    view = pdf_pipeline.view(store.document)
+    assert view is not None and view["complete"] is False
+    assert view["summary"]["ocr_failed"] == 1
+
+
+def test_an_interrupted_job_is_shown_as_interrupted_and_can_be_started_again(
+    store: _Store,
+) -> None:
+    structure = _stored(store, _scanned(1))
+    structure["ocr"]["status"] = "running"
+    pdf_store.write_sidecar(store.document.storage_name, pdf_store.STRUCTURE, structure)
+    view = pdf_pipeline.view(store.document)
+    assert view is not None and view["ocr"]["status"] == "interrupted"
+    assert view["running"] is False
+
+
+def test_a_failed_embedding_is_recorded_on_the_index_not_hidden(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.documents.ollama_embed import EmbeddingError
+
+    async def broken(_texts: list[str], **_kwargs: Any) -> list[list[float]]:
+        raise EmbeddingError("embedding service is down")
+
+    monkeypatch.setattr(pdf_pipeline, "embed_texts", broken)
+    _stored(store, _scanned(1))
+    _run_job(store, monkeypatch, _ocr_settings())
+    saved = pdf_store.read_sidecar(store.document.storage_name, pdf_store.STRUCTURE)
+    assert saved is not None
+    assert saved["index"]["status"] == "failed"
+    assert "embedding service is down" in saved["index"]["error"]
+    view = pdf_pipeline.view(store.document)
+    assert view is not None and view["complete"] is False
+
+
+# --- enrichment -----------------------------------------------------------------------------
+
+
+def _enrich(
+    store: _Store,
+    monkeypatch: pytest.MonkeyPatch,
+    replies: dict[str, Any],
+    embed_ok: bool = True,
+) -> dict[str, Any]:
+    _stored(store, _digital(pages=2))
+    settings = get_settings()
+
+    async def ask(system: str, _body: str, _settings: Any) -> dict[str, Any]:
+        key = (
+            "classify"
+            if system == pdf_enrichment._CLASSIFY
+            else "table"
+            if system == pdf_enrichment._TABLE
+            else "section"
+        )
+        reply = replies[key]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    async def embed(texts: list[str], **_kwargs: Any) -> list[list[float]]:
+        if not embed_ok:
+            raise pdf_enrichment.EmbeddingError("embedding service is down")
+        return [[1.0, float(len(text))] for text in texts]
+
+    monkeypatch.setattr(pdf_enrichment, "_ask", ask)
+    monkeypatch.setattr(pdf_enrichment, "embed_texts", embed)
+    monkeypatch.setattr(pdf_enrichment, "get_document", _return(store.document))
+    asyncio.run(
+        pdf_enrichment.enrich_document(store.document.id, store.document.storage_name, settings)
+    )
+    state = pdf_store.read_sidecar(store.document.storage_name, pdf_store.ENRICHMENT)
+    assert state is not None
+    return state
+
+
+def _return(value: Any):
+    async def inner(_id: uuid.UUID) -> Any:
+        return value
+
+    return inner
+
+
+GOOD = {
+    "classify": {"title": "ACME Annual Report", "document_type": "report", "domain": "operations"},
+    "section": {
+        "summary": "The company shipped units and controlled costs.",
+        "glossary": [{"term": "operations team", "definition": "The group controlling costs."}],
+        "key_facts": [{"fact": "The company shipped 1,250 units.", "page": 1}],
+        "relationships": [
+            {"subject": "operations team", "relation": "controlled", "object": "Costs", "page": 1}
+        ],
+    },
+    "table": {"explanation": "North shipped 400 units and South shipped 850 units."},
+}
+
+
+def test_enrichment_keeps_only_notes_the_source_supports(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = json.loads(json.dumps(GOOD))
+    bad["section"]["glossary"].append({"term": "blockchain", "definition": "Not in the text."})
+    bad["section"]["key_facts"] += [
+        {"fact": "Profit reached 9,999 units.", "page": 1},
+        {"fact": "Something on a page that does not exist.", "page": 99},
+    ]
+    bad["section"]["relationships"].append(
+        {"subject": "operations team", "relation": "owns", "object": "Atlantis", "page": 1}
+    )
+    bad["table"] = {"explanation": "North shipped 777 units."}
+    state = _enrich(store, monkeypatch, bad)
+    assert state["provenance"] == "llm_inferred"
+    assert {entry["term"] for entry in state["glossary"]} == {"operations team"}
+    assert state["dropped"]["glossary"] >= 1
+    assert state["dropped"]["relationships"] >= 1
+    assert state["dropped"]["key_facts"] >= 1
+    grounded = {fact["fact"]: fact["grounded"] for fact in state["key_facts"]}
+    assert grounded["The company shipped 1,250 units."] is True
+    assert grounded["Profit reached 9,999 units."] is False
+    assert all(table["grounded"] is False for table in state["tables"])
+    indexed = " ".join(item["text"] for item in state["items"])
+    assert "9,999" not in indexed and "777" not in indexed and "Atlantis" not in indexed
+    assert "1,250" in indexed
+    assert state["status"] == "ready"
+    assert state["source_complete"] is True
+
+
+def test_a_failed_model_call_is_recorded_per_item_and_the_status_is_partial(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies = dict(GOOD) | {
+        "table": pdf_enrichment.EnrichmentError("The model call failed: timeout")
+    }
+    state = _enrich(store, monkeypatch, replies)
+    assert state["status"] == "partial"
+    assert any(
+        item["item"].startswith("table ") and "timeout" in item["error"] for item in state["errors"]
+    )
+    assert state["sections"] and state["classification"]["title"] == "ACME Annual Report"
+
+
+def test_a_failed_embedding_makes_the_enrichment_partial_not_ready(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _enrich(store, monkeypatch, GOOD, embed_ok=False)
+    assert state["index"]["status"] == "failed"
+    assert state["status"] == "partial"
+    assert any(item["item"] == "index" for item in state["errors"])
+    assert state["items"] == []
+
+
+def test_enrichment_of_a_document_with_unread_pages_says_the_source_was_incomplete(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stored(store, _mixed())
+    monkeypatch.setattr(pdf_enrichment, "_ask", _return_ask(GOOD))
+    monkeypatch.setattr(pdf_enrichment, "embed_texts", _embed)
+    monkeypatch.setattr(pdf_enrichment, "get_document", _return(store.document))
+    asyncio.run(
+        pdf_enrichment.enrich_document(
+            store.document.id, store.document.storage_name, get_settings()
+        )
+    )
+    state = pdf_store.read_sidecar(store.document.storage_name, pdf_store.ENRICHMENT)
+    assert state is not None and state["source_complete"] is False
+
+
+def _return_ask(replies: dict[str, Any]):
+    async def ask(system: str, _body: str, _settings: Any) -> dict[str, Any]:
+        key = (
+            "classify"
+            if system == pdf_enrichment._CLASSIFY
+            else "table"
+            if system == pdf_enrichment._TABLE
+            else "section"
+        )
+        return replies[key]
+
+    return ask
+
+
+async def _embed(texts: list[str], **_kwargs: Any) -> list[list[float]]:
+    return [[1.0, float(len(text))] for text in texts]
+
+
+def test_chat_uses_enrichment_notes_only_while_the_text_is_unchanged(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enrich(store, monkeypatch, GOOD)
+    settings = get_settings()
+    name = store.document.storage_name
+    current = store.document.extracted_text
+    found = asyncio.run(pdf_enrichment.context_for(name, "units shipped", current, settings))
+    assert found.used > 0 and "written by a language model" in found.text
+    assert "ACME Annual Report" in found.text
+    stale = asyncio.run(
+        pdf_enrichment.context_for(name, "units shipped", current + " edited", settings)
+    )
+    assert stale.text == "" and "out of date" in (stale.note or "")
+
+
+def test_enrichment_context_is_empty_for_a_failed_run(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_store.write_sidecar("nothing.pdf", pdf_store.ENRICHMENT, {"status": "failed"})
+    found = asyncio.run(pdf_enrichment.context_for("nothing.pdf", "q", "text", get_settings()))
+    assert (found.text, found.used) == ("", 0)
+
+
+# --- upload and chat wiring -----------------------------------------------------------------
+
+
+def test_chat_context_for_a_pdf_lists_unread_pages_and_never_calls_them_absent(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.answer_steps import StepLog
+
+    structure = _stored(store, _scanned(2))
+    fail_ocr_page(structure, 2, "engine refused this page")
+    apply_ocr_page(
+        structure,
+        1,
+        pdf_ocr.normalize("pp-ocr", {"rec_texts": ["x"], "rec_boxes": [[1, 2, 3, 4]]}, 1.0),
+        "pp-ocr",
+        1,
+    )
+    pdf_store.write_sidecar(store.document.storage_name, pdf_store.STRUCTURE, structure)
+
+    async def go() -> tuple[str, StepLog]:
+        trail = StepLog()
+        text = await library._pdf_context(
+            store.document, "what is on page 2", get_settings(), trail
+        )
+        return text, trail
+
+    context, trail = asyncio.run(go())
+    assert "Pages 2 of this PDF have no recognised text" in context
+    assert "Do not say the document lacks the answer" in context
+    assert trail.steps[0]["status"] == "failed"
+    assert "Pages 2 were not read" in trail.steps[0]["detail"]
+
+
+def test_deleting_a_pdf_removes_its_structure_and_enrichment_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(library, "_upload_dir", lambda: tmp_path)
+    monkeypatch.setattr(pdf_store, "upload_dir", lambda: tmp_path)
+    for name in (
+        "a.pdf",
+        "a.pdf.structure.json",
+        "a.pdf.enrichment.json",
+        "a.pdf.intelligence.json",
+    ):
+        (tmp_path / name).write_text("x")
+    library._remove_stored_files("a.pdf")
+    assert list(tmp_path.iterdir()) == []
+
+
+# --- API ------------------------------------------------------------------------------------
+
+OWNER = uuid.uuid4()
+
+
+def _person(user_id: uuid.UUID, role: str = "member"):
+    from app.models.user import User
+
+    return User(id=user_id, email="p@nexusai.local", display_name="P", password_hash="x", role=role)
+
+
+@pytest.fixture
+def api(client, store: _Store, monkeypatch: pytest.MonkeyPatch):
+    from app.api.auth import current_user
+    from app.repositories import uploads
+
+    store.document.owner_id = OWNER
+
+    async def can_view(_user: Any, _document_id: uuid.UUID) -> None:
+        return None
+
+    async def get(_document_id: uuid.UUID) -> SimpleNamespace:
+        return store.document
+
+    monkeypatch.setattr(library, "ensure_can_view", can_view)
+    monkeypatch.setattr(uploads, "get_document", get)
+    client.sign_in = lambda user: client.app.dependency_overrides.__setitem__(
+        current_user, lambda: user
+    )
+    client.sign_in(_person(OWNER))
+    yield client
+    client.app.dependency_overrides.clear()
+
+
+def test_the_pdf_view_lists_pages_routes_and_unread_work(api, store: _Store) -> None:
+    _stored(store, _mixed())
+    body = api.get(f"/api/v1/library/{store.document.id}/pdf").json()
+    assert body["can_edit"] is True
+    assert [
+        (page["page"], page["kind"], page["route"], page["status"]) for page in body["pages"]
+    ] == [
+        (1, "digital", "native", "ready"),
+        (2, "scanned", "ocr", "pending"),
+        (3, "blank", "none", "ready"),
+    ]
+    assert body["summary"]["ocr_pending"] == 1 and body["complete"] is False
+    assert isinstance(body["pages"][0]["blocks"], int)
+
+
+def test_a_viewer_sees_the_pdf_but_cannot_start_processing(api, store: _Store, monkeypatch) -> None:
+    _stored(store, _mixed())
+    api.sign_in(_person(uuid.uuid4()))
+    assert api.get(f"/api/v1/library/{store.document.id}/pdf").json()["can_edit"] is False
+    started: list[bool] = []
+    monkeypatch.setattr(library_api, "process_pdf", lambda *a, **k: started.append(True) or True)
+    assert api.post(f"/api/v1/library/{store.document.id}/pdf/process").status_code == 403
+    assert started == []
+
+
+def test_the_owner_can_retry_pages_or_only_the_enrichment(api, store: _Store, monkeypatch) -> None:
+    _stored(store, _mixed())
+    calls: list[bool] = []
+    monkeypatch.setattr(
+        library_api,
+        "process_pdf",
+        lambda _doc, enrich_only=False: calls.append(enrich_only) or True,
+    )
+    url = f"/api/v1/library/{store.document.id}/pdf/process"
+    assert api.post(url).status_code == 202
+    assert api.post(url, params={"step": "enrichment"}).json() == {
+        "started": True,
+        "step": "enrichment",
+    }
+    assert calls == [False, True]
+    assert api.post(url, params={"step": "bogus"}).status_code == 422
+
+
+def test_starting_a_job_that_is_already_running_is_a_conflict(
+    api, store: _Store, monkeypatch
+) -> None:
+    _stored(store, _mixed())
+    monkeypatch.setattr(library_api, "process_pdf", lambda *a, **k: False)
+    assert api.post(f"/api/v1/library/{store.document.id}/pdf/process").status_code == 409
+
+
+def test_a_document_without_a_pdf_structure_is_not_found(api, store: _Store) -> None:
+    assert api.get(f"/api/v1/library/{store.document.id}/pdf").status_code == 404
+    assert api.post(f"/api/v1/library/{store.document.id}/pdf/process").status_code == 404

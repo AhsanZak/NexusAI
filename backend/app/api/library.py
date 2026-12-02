@@ -4,7 +4,7 @@ import asyncio
 import json
 import uuid
 from dataclasses import dataclass
-from typing import Annotated, NoReturn
+from typing import Annotated, Literal, NoReturn
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -59,6 +59,8 @@ from app.services.library import (
     correct_intelligence,
     documents_for,
     max_upload_bytes,
+    pdf_overview,
+    process_pdf,
     save_upload,
     share_document,
     unshare_document,
@@ -536,6 +538,39 @@ async def ask_library_document_stream(
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.get("/library/{document_id}/pdf")
+async def pdf_structure(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+) -> dict[str, object]:
+    """How a PDF was read: page routes, OCR and index state, headings, tables and enrichment."""
+    from app.repositories.uploads import get_document
+
+    await _open_workbook(user, document_id)
+    document = await get_document(document_id)
+    shown = pdf_overview(document) if document is not None else None
+    if document is None or shown is None:
+        _fail(status.HTTP_404_NOT_FOUND, "This document has no PDF structure", DocumentNotFound(""))
+    shown["can_edit"] = user.role == "super_admin" or user.id == document.owner_id
+    return shown
+
+
+@router.post("/library/{document_id}/pdf/process", status_code=status.HTTP_202_ACCEPTED)
+async def pdf_process(
+    document_id: uuid.UUID,
+    user: Annotated[User, Depends(current_user)],
+    step: Annotated[Literal["pages", "enrichment"], Query()] = "pages",
+) -> dict[str, object]:
+    """Retry unread pages (then enrich), or only run the Ollama enrichment again."""
+    document = await _owner_document(user, document_id)
+    if pdf_overview(document) is None:
+        _fail(status.HTTP_404_NOT_FOUND, "This document has no PDF structure", DocumentNotFound(""))
+    started = process_pdf(document, enrich_only=step == "enrichment")
+    if not started:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This PDF is already being processed")
+    return {"started": True, "step": step}
 
 
 async def _notes_owner(user: User, document_id: uuid.UUID):

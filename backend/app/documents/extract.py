@@ -14,7 +14,6 @@ from app.documents.langchain_load import (
     load_docx,
     load_html,
     load_json,
-    load_pdf_pages,
     load_text,
     temporary_upload,
 )
@@ -39,8 +38,6 @@ _TEXT = {".txt", ".md", ".csv"}
 _HTML = {".html", ".htm"}
 _JSON = {".json"}
 _IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
-_OCR_PAGE_BUDGET = 12
-_TABLE_PAGE_LIMIT = 40
 
 
 def extract_upload(filename: str, data: bytes) -> ExtractedDocument:
@@ -151,70 +148,15 @@ def _extract_image(filename: str, data: bytes) -> ExtractedDocument:
 
 
 def _extract_pdf(data: bytes) -> ExtractedDocument:
+    from app.documents.pdf_structure import PdfUnreadable, build_structure, has_content, render_text
+
     try:
-        with temporary_upload(data, ".pdf") as path:
-            pages, error = load_pdf_pages(path)
-    except LoaderFailed as exc:
+        structure = build_structure(data)
+    except PdfUnreadable as exc:
         raise UnsupportedFile(str(exc)) from exc
-    tables = _pdf_tables(data) if len(pages) <= _TABLE_PAGE_LIMIT else []
-    parts: list[str] = []
-    ocr_used = 0
-    skipped_scan = False
-    for index, page_text in enumerate(pages, start=1):
-        page_tables = tables[index - 1] if index - 1 < len(tables) else []
-        if page_tables:
-            page_text = f"{page_text}\n\n" + "\n\n".join(page_tables)
-        if len(page_text.strip()) < 40:
-            if ocr_used < _OCR_PAGE_BUDGET:
-                ocr_text = _ocr_pdf_page(data, index - 1)
-                ocr_used += 1
-                if ocr_text:
-                    page_text = f"{page_text}\n\n{ocr_text}".strip()
-            else:
-                skipped_scan = True
-        parts.append(f"## Page {index}\n{page_text}".strip())
-    if error:
-        parts.append(error)
-    if skipped_scan:
-        parts.append(
-            "Later image-only pages were not scanned. The text pages above were read."
-        )
-    return ExtractedDocument("\n\n".join(parts), "pypdf")
-
-
-def _pdf_tables(data: bytes) -> list[list[str]]:
-    """Add markdown tables when pdfplumber can see them. A bad page is skipped."""
-    import pdfplumber
-
-    found: list[list[str]] = []
-    try:
-        pdf = pdfplumber.open(io.BytesIO(data))
-    except Exception:
-        return []
-    try:
-        for page in pdf.pages:
-            try:
-                raw_tables = page.extract_tables() or []
-            except Exception:
-                raw_tables = []
-            rendered = [markdown_table(table) for table in raw_tables]
-            found.append([table for table in rendered if table])
-    finally:
-        pdf.close()
-    return found
-
-
-def _ocr_pdf_page(data: bytes, page_index: int) -> str:
-    import pypdfium2 as pdfium  # type: ignore[import-untyped]
-
-    document = pdfium.PdfDocument(data)
-    try:
-        page = document[page_index]
-        bitmap = page.render(scale=2)
-        image = bitmap.to_pil()
-    finally:
-        document.close()
-    return ocr_image(image)
+    if not has_content(structure):
+        raise EmptyDocument("No text or table cells could be read from this file")
+    return ExtractedDocument(render_text(structure), "pymupdf", structure)
 
 
 def _extract_docx(data: bytes) -> ExtractedDocument:

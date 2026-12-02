@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     ollama_intent_model: str = "qwen3:8b"
     ollama_embed_model: str = "bge-m3:latest"
     openai_model: str = "gpt-4o-mini"
+    pdf_ocr_engine: str = "paddleocr-vl"
+    pdf_ocr_python: str = ""
+    pdf_ocr_device: str = "cpu"
+    pdf_ocr_dpi: int = 150
+    pdf_ocr_start_timeout_seconds: float = 900
+    pdf_ocr_page_timeout_seconds: float = 600
+    pdf_enrichment_enabled: bool = True
     litellm_master_key: str = Field(
         default="",
         repr=False,
@@ -70,6 +77,12 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def ocr_python_path(self) -> Path:
+        if self.pdf_ocr_python.strip():
+            return Path(self.pdf_ocr_python.strip())
+        return Path(__file__).resolve().parents[2] / ".ocr-venv" / "bin" / "python"
 
     @property
     def openai_configured(self) -> bool:

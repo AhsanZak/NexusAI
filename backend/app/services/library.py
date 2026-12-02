@@ -26,7 +26,8 @@ from app.documents.excel_chat import (
 )
 from app.documents.extract import ExtractedDocument, extract_upload
 from app.documents.ollama_embed import EmbeddingError, embed_texts
-from app.documents.vectors import chunk_text, rank_by_vector, rank_chunks
+from app.documents.pdf_store import STRUCTURE, read_sidecar, upload_dir, write_sidecar
+from app.documents.vectors import EMBEDDING_KIND, chunk_text, rank_by_vector, rank_chunks
 from app.intent import UserIntent, apply_intent, classify_intent
 from app.knowledge import infer_space, require_file
 from app.models.access_grant import AccessGrant
@@ -51,6 +52,7 @@ from app.schemas.library import (
     LibraryDocument,
     LibraryExcerpt,
 )
+from app.services import pdf_enrichment, pdf_pipeline
 from app.services.access import create_permission, delete_permission, update_permission
 from app.services.answer_steps import StepLog
 from app.services.chat_context import append_prior
@@ -68,7 +70,7 @@ ANALYTICS_INTENT = UserIntent(
 _MAX_BYTES = 20 * 1024 * 1024
 _FULL_TEXT_CHARS = 12000
 _IMAGE_BYTES = 8 * 1024 * 1024
-_EMBEDDING = "bge-m3"
+_EMBEDDING = EMBEDDING_KIND
 _IMAGE_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -148,9 +150,18 @@ async def save_upload(
                 for index, (content, vector) in enumerate(zip(pieces, vectors, strict=True))
             ],
         )
-        _write_excel_report(
-            storage_name, extracted.report, embedded=len(vectors), stored=len(pieces)
-        )
+        if _is_excel(safe_name):
+            _write_excel_report(
+                storage_name, extracted.report, embedded=len(vectors), stored=len(pieces)
+            )
+        elif _is_pdf(safe_name) and extracted.report is not None:
+            extracted.report["index"] = {
+                "status": "ready",
+                "chunks": len(pieces),
+                "embedded": len(vectors),
+                "error": None,
+            }
+            write_sidecar(storage_name, STRUCTURE, extracted.report)
         if space_id == "excel":
             from app.repositories.excel_knowledge import store_knowledge
 
@@ -167,7 +178,18 @@ async def save_upload(
         await delete_document(document.id)
         _remove_stored_files(storage_name)
         raise
+    if _is_pdf(safe_name) and extracted.report is not None:
+        process_pdf(document)
     return document
+
+
+def process_pdf(document: UploadedDocument, *, enrich_only: bool = False) -> bool:
+    """Read the unread scanned pages and enrich the document. False when a job is already live."""
+    return pdf_pipeline.start(document, _store_intelligence, enrich_only=enrich_only)
+
+
+def pdf_overview(document: UploadedDocument) -> dict[str, Any] | None:
+    return pdf_pipeline.view(document)
 
 
 async def documents_for(user: User, space: str | None = None) -> list[LibraryDocument]:
@@ -299,6 +321,7 @@ async def delete_upload(user: User, document_id: uuid.UUID, client: OpenFGAClien
         for grant in removed:
             await insert_grant(grant.subject, grant.user_id, grant.relation, grant.object_id)
         raise
+    pdf_pipeline.cancel(document_id)
     if storage_name:
         _remove_stored_files(storage_name)
 
@@ -550,6 +573,8 @@ def _remove_stored_files(storage_name: str) -> None:
     (folder / Path(storage_name).name).unlink(missing_ok=True)
     (folder / f"{Path(storage_name).name}.excel.json").unlink(missing_ok=True)
     (folder / f"{Path(storage_name).name}.intelligence.json").unlink(missing_ok=True)
+    (folder / f"{Path(storage_name).name}.structure.json").unlink(missing_ok=True)
+    (folder / f"{Path(storage_name).name}.enrichment.json").unlink(missing_ok=True)
 
 
 async def ensure_can_view(user: User, document_id: uuid.UUID) -> None:
@@ -620,6 +645,8 @@ async def ask_document(
             f"{len(excerpts)} of {len(stored)} stored passages sent to the model.",
         )
         context = _profile_context(document, question)
+        if _is_pdf(document.filename):
+            context += await _pdf_context(document, question, retrieval, trail)
         if excel:
             selection = await select_notes(document.id, question)
             if selection.used:
@@ -675,6 +702,42 @@ async def ask_document(
         excerpts=excerpts,
         steps=trail.steps,
     )
+
+
+async def _pdf_context(
+    document: UploadedDocument, question: str, settings: Settings, trail: StepLog
+) -> str:
+    """Say which pages are unread, then add the model-written notes closest to the question."""
+    structure = read_sidecar(document.storage_name, STRUCTURE)
+    if structure is None:
+        return ""
+    parts: list[str] = []
+    unread = [page["page"] for page in structure["pages"] if page["status"] != "ready"]
+    if unread:
+        listed = ", ".join(str(number) for number in unread)
+        waiting = pdf_pipeline.is_running(document.id)
+        trail.add(
+            "Some pages have no text",
+            f"Pages {listed} were not read{' yet' if waiting else ''}, "
+            "so the answer may be incomplete.",
+            status="failed",
+        )
+        parts.append(
+            f"Pages {listed} of this PDF have no recognised text. If the answer may be on them, "
+            "say that those pages were not read. Do not say the document lacks the answer."
+        )
+    found = await pdf_enrichment.context_for(
+        document.storage_name, question, document.extracted_text, settings
+    )
+    if found.text:
+        parts.append(found.text)
+        trail.add(
+            "Document notes applied",
+            f"{found.used} of {found.total} notes sent. Model-written.",
+        )
+    elif found.note:
+        trail.add("Document notes not used", found.note, status="failed")
+    return ("\n\n" + "\n\n".join(parts)) if parts else ""
 
 
 def _messages(
@@ -887,6 +950,10 @@ def _is_excel(filename: str) -> bool:
     return Path(filename).suffix.lower() in {".xlsx", ".xls"}
 
 
+def _is_pdf(filename: str) -> bool:
+    return Path(filename).suffix.lower() == ".pdf"
+
+
 def _write_excel_report(
     storage_name: str,
     report: dict[str, object] | None,
@@ -919,10 +986,7 @@ def _read_excel_report(storage_name: str) -> ExcelIngestion | None:
         return None
 
 
-def _upload_dir() -> Path:
-    folder = Path(__file__).resolve().parents[3] / "data" / "documents" / "uploads"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
+_upload_dir = upload_dir
 
 
 def _store_intelligence(document: UploadedDocument, data: bytes, extracted_text: str) -> None:
@@ -943,6 +1007,9 @@ def _store_intelligence(document: UploadedDocument, data: bytes, extracted_text:
             data=data,
             extracted_text=extracted_text,
             uploaded_at=document.created_at.isoformat(),
+            structure=read_sidecar(document.storage_name, STRUCTURE)
+            if _is_pdf(document.filename)
+            else None,
         )
         previous = _read_intelligence(document.storage_name)
         if previous is not None:

@@ -11,7 +11,7 @@ from app.documents.vectors import chunk_text
 from app.services.library import _extract_for_space
 
 
-def test_a_multipage_pdf_is_read_with_pypdf_and_split() -> None:
+def test_a_multipage_pdf_is_read_with_pymupdf_and_split() -> None:
     pages = [
         "Warehouse code ZX-44 is on the first page of this long report. " + ("alpha " * 80),
         "The second page keeps going so a large file becomes more than one chunk. "
@@ -20,7 +20,7 @@ def test_a_multipage_pdf_is_read_with_pypdf_and_split() -> None:
     ]
     extracted = extract_upload("report.pdf", _pdf(pages))
 
-    assert extracted.extractor == "pypdf"
+    assert extracted.extractor == "pymupdf"
     assert "ZX-44" in extracted.text
     assert "QM-99" in extracted.text
     assert "## Page 1" in extracted.text
@@ -113,7 +113,7 @@ def test_a_long_paragraph_is_split_by_the_langchain_splitter() -> None:
 
 
 def _pdf(pages: list[str]) -> bytes:
-    """Build a text PDF that PyPDFLoader can open without another writer library."""
+    """Build a text PDF that PyMuPDF can open without another writer library."""
     objects: list[bytes] = []
 
     def add(body: bytes) -> int:

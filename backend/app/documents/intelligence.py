@@ -48,6 +48,7 @@ def build_profile(
     data: bytes,
     extracted_text: str,
     uploaded_at: str | None,
+    structure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Collect structure from the file. Meanings stay empty unless the file states them."""
     kind = _kind(filename)
@@ -78,7 +79,7 @@ def build_profile(
     elif kind == "csv":
         _csv(profile, filename, data)
     elif kind == "pdf":
-        _pdf(profile, data, extracted_text)
+        _pdf(profile, data, extracted_text, structure)
     elif kind == "docx":
         _docx(profile, data, extracted_text)
     elif kind == "image":
@@ -364,7 +365,9 @@ def _csv(profile: dict[str, Any], filename: str, data: bytes) -> None:
     profile["metadata"]["total_worksheets"] = None
 
 
-def _pdf(profile: dict[str, Any], data: bytes, text: str) -> None:
+def _pdf(
+    profile: dict[str, Any], data: bytes, text: str, structure: dict[str, Any] | None = None
+) -> None:
     pages = re.findall(r"^## Page (\d+)", text, flags=re.MULTILINE)
     headings = [
         line.strip("# ").strip()
@@ -376,9 +379,23 @@ def _pdf(profile: dict[str, Any], data: bytes, text: str) -> None:
     profile["structure"] = {
         "pages": profile["metadata"]["total_pages"],
         "headings": headings,
-        "page_text_status": [f"Page {number}: extracted" for number in pages],
+        "page_text_status": (
+            [_page_status(page) for page in structure["pages"]]
+            if structure is not None
+            else [f"Page {number}: extracted" for number in pages]
+        ),
     }
     profile["schema"] = _tables_from_markdown(text)
+
+
+def _page_status(page: dict[str, Any]) -> str:
+    number = page["page"]
+    if page["status"] == "pending":
+        return f"Page {number}: scanned, text not recognised yet"
+    if page["status"] == "failed":
+        return f"Page {number}: not read ({page.get('error') or 'unknown error'})"
+    source = "recognised from the scan" if page["route"] == "ocr" else "extracted"
+    return f"Page {number}: {source}"
 
 
 def _docx(profile: dict[str, Any], data: bytes, text: str) -> None:

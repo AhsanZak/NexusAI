@@ -8,14 +8,63 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 _DIMENSIONS = 256
+EMBEDDING_KIND = "bge-m3"
+_PAGE_MARKER = re.compile(r"## Page (\d+)[ \t]*(?:\n|$)")
+_HEADING_LINE = re.compile(r"#{3,6} (.+)")
+_LABEL_ROOM = 60
+_HEADING_ROOM = 40
 
 
 def chunk_text(text: str, size: int = 900, table_limit: int = 4000) -> list[str]:
-    """Split prose with LangChain and keep a markdown table together with its header."""
+    """Split prose with LangChain and keep a markdown table together with its header.
+
+    Text with "## Page N" markers is chunked one page at a time, and each chunk starts with a
+    label naming its page and section so an answer can cite it.
+    """
     paragraphs = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
     if not paragraphs:
         compact = text.strip()
         return [compact] if compact else []
+    if any(_PAGE_MARKER.match(paragraph) for paragraph in paragraphs):
+        return _paged_chunks(paragraphs, size, table_limit)
+    return _chunk_paragraphs(paragraphs, size, table_limit)
+
+
+def _paged_chunks(paragraphs: list[str], size: int, table_limit: int) -> list[str]:
+    room = min(_LABEL_ROOM, size // 3)
+    pages: list[tuple[int | None, list[str]]] = []
+    for paragraph in paragraphs:
+        marker = _PAGE_MARKER.match(paragraph)
+        if marker:
+            pages.append((int(marker.group(1)), []))
+            paragraph = paragraph[marker.end() :].strip()
+            if not paragraph:
+                continue
+        if not pages:
+            pages.append((None, []))
+        pages[-1][1].append(paragraph)
+    chunks: list[str] = []
+    active = ""
+    for number, members in pages:
+        for piece in _chunk_paragraphs(members, size - room, table_limit - room):
+            matches = (_HEADING_LINE.match(line) for line in piece.splitlines())
+            headings = [found.group(1).strip() for found in matches if found]
+            opens_with_heading = _HEADING_LINE.match(piece.lstrip().splitlines()[0])
+            start = headings[0] if opens_with_heading else active
+            if headings:
+                active = headings[-1]
+            chunks.append(f"{_label(number, start)}\n{piece}" if number is not None else piece)
+    return chunks
+
+
+def _label(page: int, heading: str) -> str:
+    if not heading:
+        return f"[Page {page}]"
+    short = heading if len(heading) <= _HEADING_ROOM else heading[: _HEADING_ROOM - 1] + "…"
+    return f"[Page {page} · {short}]"
+
+
+def _chunk_paragraphs(paragraphs: list[str], size: int, table_limit: int) -> list[str]:
     chunks: list[str] = []
     current = ""
     for paragraph in paragraphs:

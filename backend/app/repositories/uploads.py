@@ -54,6 +54,16 @@ async def insert_chunks(
         await session.commit()
 
 
+async def update_document_text(document_id: uuid.UUID, text: str, extractor: str) -> None:
+    async with SessionLocal() as session:
+        document = await session.get(UploadedDocument, document_id)
+        if document is None:
+            return
+        document.extracted_text = text
+        document.extractor = extractor
+        await session.commit()
+
+
 async def list_documents() -> list[UploadedDocument]:
     async with SessionLocal() as session:
         result = await session.execute(
