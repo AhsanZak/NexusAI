@@ -1,6 +1,7 @@
 """PDF inspection, native structure, OCR runner, page-aware chunks, enrichment and the job."""
 
 import asyncio
+import base64
 import json
 import sys
 import uuid
@@ -327,6 +328,43 @@ def test_a_worker_that_hangs_is_stopped_and_the_page_is_failed(tmp_path: Path) -
     results = _run_fake(tmp_path, [4], 4, pdf_ocr_page_timeout_seconds=1)
     assert results[4].blocks is None
     assert "no result within 1 seconds" in (results[4].error or "")
+
+
+ECHO_WORKER = """
+import argparse, json, os, sys
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine"); parser.add_argument("--device"); parser.add_argument("--manifest")
+args = parser.parse_args()
+pages = json.load(open(args.manifest))["pages"]
+sys.stdout.write("@@RESULT@@ " + json.dumps({"event": "ready"}) + "\\n")
+for item in pages:
+    seen = [os.environ.get("TMPDIR"), os.path.dirname(item["image"])]
+    sys.stdout.write("@@RESULT@@ " + json.dumps({"page": item["page"], "ok": True, "seconds": 0.1,
+        "raw": {"rec_texts": seen, "rec_boxes": [[0, 0, 10, 10], [0, 20, 10, 30]]}}) + "\\n")
+    sys.stdout.flush()
+"""
+
+
+def test_the_worker_and_its_renders_use_disk_scratch_not_the_system_temp_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A small RAM-backed /tmp filled up while the OCR model downloaded, and the worker hung.
+    scratch = tmp_path / "scratch"
+    monkeypatch.setattr("app.documents.pdf_ocr.scratch_dir", lambda: scratch.mkdir() or scratch)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "small-ram-disk"))
+    script = tmp_path / "echo_worker.py"
+    script.write_text(ECHO_WORKER)
+    results: dict[int, OcrPage] = {}
+
+    async def collect(result: OcrPage) -> None:
+        results[result.number] = result
+
+    asyncio.run(run_ocr(_scanned(1), [1], _ocr_settings(), collect, [sys.executable, str(script)]))
+    assert results[1].blocks is not None, results[1].error
+    worker_temp, render_folder = (block["text"] for block in results[1].blocks)
+    assert worker_temp == str(scratch)
+    assert Path(render_folder).parent == scratch
+    assert list(scratch.iterdir()) == [], "the render folder is removed when OCR finishes"
 
 
 def test_a_missing_ocr_environment_is_reported_not_hidden(tmp_path: Path) -> None:
@@ -831,3 +869,215 @@ def test_starting_a_job_that_is_already_running_is_a_conflict(
 def test_a_document_without_a_pdf_structure_is_not_found(api, store: _Store) -> None:
     assert api.get(f"/api/v1/library/{store.document.id}/pdf").status_code == 404
     assert api.post(f"/api/v1/library/{store.document.id}/pdf/process").status_code == 404
+
+
+# --- large files ----------------------------------------------------------------------------
+
+
+def test_a_large_file_is_read_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    seen: list[int] = []
+
+    def slow_extract(_space: str, _name: str, _data: bytes) -> Any:
+        seen.append(threading.get_ident())
+        raise EmptyDocument("stop here")
+
+    monkeypatch.setattr(library, "_extract_for_space", slow_extract)
+    loop_thread: list[int] = []
+
+    async def run() -> None:
+        loop_thread.append(threading.get_ident())
+        with pytest.raises(EmptyDocument):
+            await library.save_upload(
+                _person(OWNER), "big.pdf", "application/pdf", b"x", None, "pdf"
+            )  # type: ignore[arg-type]
+
+    asyncio.run(run())
+    assert seen and seen[0] != loop_thread[0]
+
+
+# --- scanned pages read by a vision model on the Ollama server -------------------------------
+
+ARABIC = "تأسست الشركة عام 1934 في اليابان."
+CAR_TABLE = (
+    "<table><tr><th>Model</th><th>Year</th></tr><tr><td>Corolla</td><td>1966</td></tr></table>"
+)
+
+
+class _Ollama:
+    """A real HTTP server that answers /api/chat like Ollama and remembers what it was sent."""
+
+    def __init__(self) -> None:
+        import http.server
+        import threading
+
+        self.requests: list[dict[str, Any]] = []
+        self.status = 200
+        self.reply: dict[str, Any] = {}
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers["Content-Length"])
+                outer.requests.append(json.loads(self.rfile.read(length)))
+                body = json.dumps(outer.reply).encode()
+                self.send_response(outer.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def answer(self, blocks: Any, **extra: Any) -> None:
+        content = blocks if isinstance(blocks, str) else json.dumps({"blocks": blocks})
+        self.reply = {"message": {"role": "assistant", "content": content}, "done": True} | extra
+
+
+@pytest.fixture
+def ollama() -> Any:
+    fake = _Ollama()
+    yield fake
+    fake.server.shutdown()
+    fake.server.server_close()
+
+
+def _vision_settings(fake: _Ollama, **changes: Any):
+    return _ocr_settings(
+        pdf_ocr_engine="ollama-vl",
+        pdf_ocr_python="/nonexistent/python",
+        ollama_base_url=fake.url,
+        pdf_ocr_ollama_model="qwen3-vl:test",
+        **changes,
+    )
+
+
+def _read_with_vision(fake: _Ollama, pages: int = 1, **changes: Any) -> dict[int, OcrPage]:
+    results: dict[int, OcrPage] = {}
+
+    async def collect(result: OcrPage) -> None:
+        results[result.number] = result
+
+    asyncio.run(
+        run_ocr(
+            _scanned(pages), list(range(1, pages + 1)), _vision_settings(fake, **changes), collect
+        )
+    )
+    return results
+
+
+def test_a_vision_model_reads_the_page_in_its_own_script_with_boxes_in_points(
+    ollama: _Ollama,
+) -> None:
+    ollama.answer(
+        [
+            {
+                "type": "heading",
+                "level": 1,
+                "text": "تويوتا لاند كروزر",
+                "box": [100, 50, 900, 100],
+            },
+            {"type": "paragraph", "text": ARABIC, "box": [0, 0, 500, 500]},
+            {"type": "table", "text": CAR_TABLE, "box": [100, 600, 900, 800]},
+            {"type": "image", "text": "", "box": [100, 850, 400, 950]},
+            {"type": "page_number", "text": "7", "box": [480, 960, 520, 990]},
+        ]
+    )
+    result = _read_with_vision(ollama)[1]
+    assert result.error is None and result.blocks is not None
+    kinds = [block["type"] for block in result.blocks]
+    assert kinds == ["heading", "paragraph", "table", "image", "page_number"]
+    assert result.blocks[0]["level"] == 1 and result.blocks[0]["text"] == "تويوتا لاند كروزر"
+    assert result.blocks[1]["text"] == ARABIC
+    assert result.blocks[2]["table"]["rows"] == [["Model", "Year"], ["Corolla", "1966"]]
+    assert {block["source"] for block in result.blocks} == {"ollama-vl"}
+    page_box = pymupdf.open(stream=_scanned(1))[0].rect
+    width, height = page_box.width, page_box.height
+    assert result.blocks[1]["bbox"] == pytest.approx([0, 0, width / 2, height / 2], abs=0.5)
+    sent = ollama.requests[0]
+    assert sent["model"] == "qwen3-vl:test" and sent["stream"] is False
+    assert sent["options"]["temperature"] == 0 and sent["think"] is False
+    assert "blocks" in sent["format"]["properties"]
+    picture = base64.b64decode(sent["messages"][0]["images"][0])
+    assert picture.startswith(b"\x89PNG")
+
+
+def test_a_page_the_model_cut_short_is_failed_not_stored_as_if_complete(ollama: _Ollama) -> None:
+    ollama.answer(
+        [{"type": "paragraph", "text": "half a page", "box": [0, 0, 100, 100]}],
+        done_reason="length",
+    )
+    result = _read_with_vision(ollama)[1]
+    assert result.blocks is None
+    assert "ran out of output space" in (result.error or "")
+
+
+def test_an_answer_that_is_not_blocks_fails_the_page_and_the_next_page_still_reads(
+    ollama: _Ollama,
+) -> None:
+    ollama.answer("this is not json")
+    first = _read_with_vision(ollama)[1]
+    assert first.blocks is None and "did not return the page as blocks" in (first.error or "")
+    ollama.answer([{"type": "paragraph", "text": "fine", "box": [0, 0, 10, 10]}])
+    assert _read_with_vision(ollama)[1].blocks is not None
+
+
+def test_a_missing_or_impossible_box_stays_unknown_and_the_text_is_kept(ollama: _Ollama) -> None:
+    ollama.answer(
+        [
+            {"type": "paragraph", "text": "no box", "box": []},
+            {"type": "paragraph", "text": "backwards box", "box": [500, 500, 100, 100]},
+            {"type": "paragraph", "text": "outside the page", "box": [-50, 0, 2000, 500]},
+        ]
+    )
+    blocks = _read_with_vision(ollama)[1].blocks
+    assert blocks is not None
+    assert [block["text"] for block in blocks] == ["no box", "backwards box", "outside the page"]
+    assert blocks[0]["bbox"] == [0.0, 0.0, 0.0, 0.0] and blocks[1]["bbox"] == [0.0, 0.0, 0.0, 0.0]
+    assert blocks[2]["bbox"][0] == 0.0 and blocks[2]["bbox"][2] > 0
+
+
+def test_a_blank_answer_is_an_empty_page_not_an_error(ollama: _Ollama) -> None:
+    ollama.answer([])
+    result = _read_with_vision(ollama)[1]
+    assert result.blocks == [] and result.error is None
+
+
+def test_a_missing_model_or_unreachable_server_is_reported_as_unavailable(
+    ollama: _Ollama,
+) -> None:
+    ollama.status = 404
+    with pytest.raises(OcrUnavailable, match="qwen3-vl:test is not installed"):
+        _read_with_vision(ollama)
+    ollama.server.shutdown()
+    ollama.server.server_close()
+    with pytest.raises(OcrUnavailable, match="could not be reached"):
+        _read_with_vision(ollama)
+
+
+def test_the_vision_engine_runs_the_whole_job_and_indexes_the_text(
+    store: _Store, ollama: _Ollama
+) -> None:
+    ollama.answer([{"type": "paragraph", "text": ARABIC, "box": [100, 100, 900, 200]}])
+    _stored(store, _scanned(1))
+    asyncio.run(
+        pdf_pipeline.process_pages(
+            store.document.id,
+            store.document.storage_name,
+            _vision_settings(ollama),
+            lambda _doc, _data, text: store.profiles.append(text),
+        )
+    )
+    saved = pdf_store.read_sidecar(store.document.storage_name, pdf_store.STRUCTURE)
+    assert saved is not None and saved["ocr"]["status"] == "done"
+    assert saved["ocr"]["engine"] == "ollama-vl" and saved["pages"][0]["source"] == "ollama-vl"
+    assert ARABIC in store.document.extracted_text
+    assert store.extractor == "pymupdf+ollama-vl"
+    assert any(ARABIC in chunk[1] for chunk in store.chunks)
+    assert saved["index"]["status"] == "ready"

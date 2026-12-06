@@ -6,19 +6,29 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from app.core.config import Settings
+from app.documents import pdf_ocr_ollama
 from app.documents.pdf_structure import normalize_pp, normalize_vl, open_pdf
 
 MARKER = "@@RESULT@@ "
 WORKER = Path(__file__).resolve().parents[2] / "ocr_worker" / "worker.py"
 _READER_LIMIT = 1 << 26
 _ERROR_TAIL = 400
-ENGINES = {"paddleocr-vl", "pp-ocr"}
+ENGINES = {"paddleocr-vl", "pp-ocr", pdf_ocr_ollama.ENGINE}
+
+
+def scratch_dir() -> Path:
+    """Disk space for OCR work. The system temp folder is often a small RAM disk, and the
+    OCR model alone is a download of almost 2 GB, so the worker must not depend on it."""
+    folder = Path(__file__).resolve().parents[3] / "data" / "documents" / "ocr-scratch"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 class OcrUnavailable(Exception):
@@ -61,10 +71,14 @@ async def run_ocr(
     engine = settings.pdf_ocr_engine
     if engine not in ENGINES:
         raise OcrUnavailable(f"Unknown OCR engine: {engine}")
+    if engine == pdf_ocr_ollama.ENGINE:
+        await _run_ollama(data, pages, settings, on_page)
+        return
     base = command if command is not None else worker_command(settings)
     pending = set(pages)
     reason: str | None = None
-    with tempfile.TemporaryDirectory() as folder:
+    scratch = scratch_dir()
+    with tempfile.TemporaryDirectory(dir=scratch) as folder:
         root = Path(folder)
         scales = await asyncio.to_thread(_render, data, pages, settings.pdf_ocr_dpi, root)
         manifest = root / "manifest.json"
@@ -82,7 +96,11 @@ async def run_ocr(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=errors,
                 limit=_READER_LIMIT,
-                env={**os.environ, "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True"},
+                env={
+                    **os.environ,
+                    "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True",
+                    "TMPDIR": str(scratch),
+                },
             )
             reason = await _collect(process, pending, scales, engine, settings, on_page)
         tail = (root / "stderr.log").read_bytes()[-_ERROR_TAIL:].decode("utf-8", "replace")
@@ -92,6 +110,50 @@ async def run_ocr(
         )
         detail = " ".join(tail.split())
         await on_page(OcrPage(number, None, f"{message} {detail}".strip(), 0.0))
+
+
+async def _run_ollama(
+    data: bytes, pages: list[int], settings: Settings, on_page: PageHandler
+) -> None:
+    """Read the pages one by one with a vision model on the Ollama server."""
+    for number in pages:
+        started = time.monotonic()
+        try:
+            png, width, height, scale = await asyncio.to_thread(
+                _render_one, data, number, settings.pdf_ocr_dpi
+            )
+            blocks = await pdf_ocr_ollama.read_page(
+                png,
+                base_url=settings.ollama_base_url,
+                model=settings.pdf_ocr_ollama_model,
+                timeout=settings.pdf_ocr_page_timeout_seconds,
+            )
+            raw = pdf_ocr_ollama.parsing_result(blocks, width, height)
+            result = OcrPage(
+                number,
+                normalize_vl(raw, scale, pdf_ocr_ollama.ENGINE),
+                None,
+                round(time.monotonic() - started, 1),
+            )
+        except pdf_ocr_ollama.OllamaOcrUnavailable as exc:
+            raise OcrUnavailable(str(exc)) from exc
+        except pdf_ocr_ollama.OllamaOcrPageError as exc:
+            result = OcrPage(number, None, str(exc), 0.0)
+        except Exception as exc:
+            result = OcrPage(
+                number, None, f"The OCR result could not be read ({type(exc).__name__}).", 0.0
+            )
+        await on_page(result)
+
+
+def _render_one(data: bytes, number: int, dpi: int) -> tuple[bytes, int, int, float]:
+    document = open_pdf(data)
+    try:
+        page = document[number - 1]
+        pixmap = page.get_pixmap(dpi=dpi)
+        return pixmap.tobytes("png"), pixmap.width, pixmap.height, pixmap.width / page.rect.width
+    finally:
+        document.close()
 
 
 def _render(data: bytes, pages: list[int], dpi: int, root: Path) -> dict[int, float]:

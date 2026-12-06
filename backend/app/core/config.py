@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     ollama_embed_model: str = "bge-m3:latest"
     openai_model: str = "gpt-4o-mini"
     pdf_ocr_engine: str = "paddleocr-vl"
+    pdf_ocr_ollama_model: str = "qwen3-vl:32b-instruct"
     pdf_ocr_python: str = ""
     pdf_ocr_device: str = "cpu"
     pdf_ocr_dpi: int = 150
