@@ -15,6 +15,7 @@ from typing import Any
 import pymupdf
 from bs4 import BeautifulSoup
 
+from app.documents.bidi_order import has_rtl, logical_line, span_text
 from app.documents.langchain_load import explain_load_error
 from app.documents.pdf_inspect import inspect_document
 
@@ -291,9 +292,23 @@ def _raw_page(page: pymupdf.Page, fact: dict[str, Any]) -> dict[str, Any]:
     return raw
 
 
+def _blocks(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> list[dict[str, Any]]:
+    """Text blocks. A page with right-to-left text is read per character, so order can be fixed."""
+    blocks = page.get_text("dict", clip=clip)["blocks"]
+    if any(
+        has_rtl(span["text"])
+        for block in blocks
+        if block["type"] == 0
+        for line in block["lines"]
+        for span in line["spans"]
+    ):
+        return page.get_text("rawdict", clip=clip)["blocks"]
+    return blocks
+
+
 def _text_blocks(page: pymupdf.Page) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
-    for block in page.get_text("dict")["blocks"]:
+    for block in _blocks(page):
         if block["type"] != 0:
             continue
         lines: list[str] = []
@@ -301,12 +316,12 @@ def _text_blocks(page: pymupdf.Page) -> list[dict[str, Any]]:
         bold = 0
         total = 0
         for line in block["lines"]:
-            text = "".join(span["text"] for span in line["spans"]).strip()
+            text = logical_line(line["spans"]).strip()
             if not text:
                 continue
             lines.append(text)
             for span in line["spans"]:
-                length = len(span["text"].strip())
+                length = len(span_text(span).strip())
                 if not length:
                     continue
                 sizes[round(span["size"], 1)] += length
@@ -334,11 +349,40 @@ def _page_tables(page: pymupdf.Page) -> list[dict[str, Any]]:
             ["" if cell is None else " ".join(str(cell).split()) for cell in row]
             for row in table.extract()
         ]
+        if any(has_rtl(cell) for row in rows for cell in row):
+            rows = _cells_in_reading_order(page, table, rows)
         rows = [row for row in rows if any(row)]
         if len(rows) < 2 or max(len(row) for row in rows) < 2:
             continue
         found.append({"bbox": [round(value, 2) for value in table.bbox], "rows": rows})
     return found
+
+
+def _cells_in_reading_order(
+    page: pymupdf.Page, table: Any, rows: list[list[str]]
+) -> list[list[str]]:
+    """Read each right-to-left cell again from its own box so its words come out in order."""
+    boxes = [cell for row in table.rows for cell in row.cells]
+    width = max(len(row) for row in rows)
+    fixed = [list(row) for row in rows]
+    for index, box in enumerate(boxes):
+        if (
+            box is None
+            or index // width >= len(fixed)
+            or index % width >= len(fixed[index // width])
+        ):
+            continue
+        row, column = divmod(index, width)
+        if not has_rtl(fixed[row][column]):
+            continue
+        lines = [
+            logical_line(line["spans"]).strip()
+            for block in _blocks(page, pymupdf.Rect(box))
+            if block["type"] == 0
+            for line in block["lines"]
+        ]
+        fixed[row][column] = " ".join(" ".join(lines).split())
+    return fixed
 
 
 def _images(page: pymupdf.Page) -> list[dict[str, Any]]:
@@ -527,8 +571,10 @@ def _page(structure: dict[str, Any], number: int) -> dict[str, Any]:
     raise KeyError(number)
 
 
-def normalize_vl(raw: dict[str, Any], scale: float) -> list[dict[str, Any]]:
-    """PaddleOCR-VL parsing result to blocks. Boxes come in pixels and leave in points."""
+def normalize_vl(
+    raw: dict[str, Any], scale: float, source: str = "paddleocr-vl"
+) -> list[dict[str, Any]]:
+    """A vision-language parsing result to blocks. Boxes come in pixels and leave in points."""
     blocks: list[dict[str, Any]] = []
     for entry in raw.get("parsing_res_list") or []:
         label = str(entry.get("block_label") or "")
@@ -540,7 +586,7 @@ def normalize_vl(raw: dict[str, Any], scale: float) -> list[dict[str, Any]]:
             "level": None,
             "table": None,
             "image": None,
-            "source": "paddleocr-vl",
+            "source": source,
             "confidence": None,
             "label": label,
         }

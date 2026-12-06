@@ -120,7 +120,8 @@ async def save_upload(
 ) -> UploadedDocument:
     safe_name = Path(filename).name.strip() or "upload.txt"
     space_id = require_file(space, safe_name).id if space else infer_space(safe_name)
-    extracted = _extract_for_space(space_id, safe_name, data)
+    # Reading a large file takes minutes of CPU. Off the event loop, other requests keep running.
+    extracted = await asyncio.to_thread(_extract_for_space, space_id, safe_name, data)
     pieces = chunk_text(extracted.text)
     settings = get_settings()
     vectors = await embed_texts(
