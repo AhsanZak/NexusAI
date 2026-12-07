@@ -134,6 +134,12 @@ def intent_by_name(name: str | None, *, needs_documents: bool | None = None) -> 
     return UserIntent(base.name, base.label, base.instruction, needs_documents)
 
 
+# These intents are defined as being about the documents. A router that names one of them and
+# still says "no documents needed" contradicts itself, and the answer would then come from the
+# model's memory instead of the file the user chose.
+_ABOUT_DOCUMENTS = {"access", "summary", "lookup"}
+
+
 def parse_router_result(payload: str) -> tuple[str, bool] | None:
     """Read the intent and whether the answer has to come from the documents."""
     match = re.search(r"\{.*\}", payload, re.DOTALL)
@@ -149,7 +155,7 @@ def parse_router_result(payload: str) -> tuple[str, bool] | None:
     if not isinstance(name, str) or name not in _INTENTS:
         return None
     needs = data.get("needs_documents")
-    if not isinstance(needs, bool):
+    if not isinstance(needs, bool) or name in _ABOUT_DOCUMENTS:
         needs = _INTENTS[name].needs_documents
     return name, needs
 

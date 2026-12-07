@@ -1,5 +1,7 @@
 """The intent of a question is read from that chat, not from another chat."""
 
+import pytest
+
 from app.intent import apply_intent, classify_intent
 from app.intent.classify import parse_intent_name, parse_router_result
 from app.intent.router import _user_text
@@ -52,7 +54,7 @@ def test_named_intents() -> None:
 
 def test_router_json_is_one_of_the_known_intents() -> None:
     assert parse_intent_name('{"intent":"follow_up"}') == "follow_up"
-    assert parse_intent_name("thinking\n{\"intent\":\"summary\"}") == "summary"
+    assert parse_intent_name('thinking\n{"intent":"summary"}') == "summary"
     assert parse_intent_name('{"intent":"other"}') is None
     assert parse_intent_name('{"intent":"identity"}') is None
     assert parse_router_result('{"intent":"new_topic","needs_documents":false}') == (
@@ -67,3 +69,51 @@ def test_router_prompt_contains_only_this_chat() -> None:
 
     assert "ZX-44" in text
     assert "QM-17" not in text
+
+
+def test_a_lookup_the_router_says_needs_no_document_still_searches_the_document() -> None:
+    # The router answered lookup with needs_documents false for a car question about a car PDF,
+    # so the model answered from memory and named the wrong designer.
+    for name in ("lookup", "summary", "access"):
+        assert parse_router_result(f'{{"intent":"{name}","needs_documents":false}}') == (name, True)
+    assert parse_router_result('{"intent":"lookup","needs_documents":true}') == ("lookup", True)
+
+
+def test_chat_only_intents_keep_the_routers_own_decision() -> None:
+    assert parse_router_result('{"intent":"new_topic","needs_documents":false}') == (
+        "new_topic",
+        False,
+    )
+    assert parse_router_result('{"intent":"follow_up","needs_documents":false}') == (
+        "follow_up",
+        False,
+    )
+    assert parse_router_result('{"intent":"new_topic","needs_documents":true}') == (
+        "new_topic",
+        True,
+    )
+
+
+def test_the_resolved_intent_for_a_contradictory_router_answer_needs_documents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import json
+
+    import httpx
+
+    from app.intent import resolve_intent
+    from app.intent import router as router_module
+
+    def answer(_request: httpx.Request) -> httpx.Response:
+        content = json.dumps({"intent": "lookup", "needs_documents": False})
+        return httpx.Response(200, json={"message": {"content": content}})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        router_module.httpx,
+        "AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(answer), **kw),
+    )
+    intent = asyncio.run(resolve_intent("Who designed the Countach V12?", None))
+    assert intent.name == "lookup" and intent.needs_documents is True
