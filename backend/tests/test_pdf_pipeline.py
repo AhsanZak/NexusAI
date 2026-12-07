@@ -915,13 +915,14 @@ class _Ollama:
         self.requests: list[dict[str, Any]] = []
         self.status = 200
         self.reply: dict[str, Any] = {}
+        self.queue: list[dict[str, Any]] = []
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 length = int(self.headers["Content-Length"])
                 outer.requests.append(json.loads(self.rfile.read(length)))
-                body = json.dumps(outer.reply).encode()
+                body = json.dumps(outer.queue.pop(0) if outer.queue else outer.reply).encode()
                 self.send_response(outer.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -986,13 +987,13 @@ def test_a_vision_model_reads_the_page_in_its_own_script_with_boxes_in_points(
             {"type": "paragraph", "text": ARABIC, "box": [0, 0, 500, 500]},
             {"type": "table", "text": CAR_TABLE, "box": [100, 600, 900, 800]},
             {"type": "image", "text": "", "box": [100, 850, 400, 950]},
-            {"type": "page_number", "text": "7", "box": [480, 960, 520, 990]},
+            {"type": "paragraph", "text": "7", "box": [480, 960, 520, 990]},
         ]
     )
     result = _read_with_vision(ollama)[1]
     assert result.error is None and result.blocks is not None
     kinds = [block["type"] for block in result.blocks]
-    assert kinds == ["heading", "paragraph", "table", "image", "page_number"]
+    assert kinds == ["heading", "paragraph", "table", "image", "paragraph"]
     assert result.blocks[0]["level"] == 1 and result.blocks[0]["text"] == "تويوتا لاند كروزر"
     assert result.blocks[1]["text"] == ARABIC
     assert result.blocks[2]["table"]["rows"] == [["Model", "Year"], ["Corolla", "1966"]]
@@ -1081,3 +1082,80 @@ def test_the_vision_engine_runs_the_whole_job_and_indexes_the_text(
     assert store.extractor == "pymupdf+ollama-vl"
     assert any(ARABIC in chunk[1] for chunk in store.chunks)
     assert saved["index"]["status"] == "ready"
+
+
+def _reply(content: str) -> dict[str, Any]:
+    return {"message": {"role": "assistant", "content": content}, "done": True}
+
+
+def test_a_poster_sized_page_is_sent_as_a_picture_the_model_can_read(ollama: _Ollama) -> None:
+    # A 4500 x 6210 pt scan at 150 dpi is 9375 x 12937 px and 38 MB; the server answered nothing.
+    document = pymupdf.open()
+    for width, height in ((4500, 6210), (595, 842)):
+        page = document.new_page(width=width, height=height)
+        page.insert_image(page.rect, stream=_scan_image("poster"))
+    ollama.answer([{"type": "paragraph", "text": "دعوة لحضور الملتقى", "box": [10, 10, 900, 100]}])
+    results: dict[int, OcrPage] = {}
+
+    async def collect(result: OcrPage) -> None:
+        results[result.number] = result
+
+    asyncio.run(
+        run_ocr(document.tobytes(), [1, 2], _vision_settings(ollama, pdf_ocr_dpi=150), collect)
+    )
+    sizes = [
+        Image.open(BytesIO(base64.b64decode(request["messages"][0]["images"][0]))).size
+        for request in ollama.requests
+    ]
+    assert max(sizes[0]) == 3072, "the poster is scaled down to the largest size allowed"
+    assert sizes[1][0] == 1240 and abs(sizes[1][1] - 1754) <= 1, "an A4 page keeps its resolution"
+    assert results[1].blocks is not None and results[2].blocks is not None
+    box = results[1].blocks[0]["bbox"]
+    assert box == pytest.approx([45, 62.1, 4050, 621], abs=1), "boxes stay in page points"
+
+
+def test_an_empty_answer_is_asked_again_once_then_reported_plainly(ollama: _Ollama) -> None:
+    ollama.queue = [
+        _reply(""),
+        _reply(json.dumps({"blocks": [{"type": "paragraph", "text": "ok", "box": [0, 0, 5, 5]}]})),
+    ]
+    recovered = _read_with_vision(ollama)[1]
+    assert recovered.blocks is not None and len(ollama.requests) == 2
+    ollama.requests.clear()
+    ollama.queue = [_reply("  "), _reply("")]
+    failed = _read_with_vision(ollama)[1]
+    assert failed.blocks is None and len(ollama.requests) == 2
+    assert "empty answer twice" in (failed.error or "")
+
+
+def test_a_malformed_answer_is_not_asked_again(ollama: _Ollama) -> None:
+    ollama.answer("not json at all")
+    assert _read_with_vision(ollama)[1].blocks is None
+    assert len(ollama.requests) == 1
+
+
+def test_a_posters_title_is_never_dropped_as_page_furniture(ollama: _Ollama) -> None:
+    # The model labelled a poster's title lines "header". The indexer leaves headers out of the
+    # searchable text, so the event name was missing from the chat. The model may not use them.
+    types = ollama_schema_types()
+    assert not {"header", "footer", "page_number"} & set(types)
+    ollama.answer(
+        [
+            {"type": "header", "text": "ملتقى الإرشاد المهني الثاني", "box": [100, 50, 900, 120]},
+            {"type": "footer", "text": "@HRDFKSA", "box": [100, 940, 400, 980]},
+            {"type": "page_number", "text": "12", "box": [480, 985, 520, 999]},
+        ]
+    )
+    blocks = _read_with_vision(ollama)[1].blocks
+    assert blocks is not None
+    assert {block["type"] for block in blocks} == {"paragraph"}
+    structure = build_structure(_scanned(1))
+    apply_ocr_page(structure, 1, blocks, "ollama-vl", 1.0)
+    text = render_text(structure)
+    assert "ملتقى الإرشاد المهني الثاني" in text and "@HRDFKSA" in text and "12" in text
+
+
+def ollama_schema_types() -> list[str]:
+    from app.documents import pdf_ocr_ollama
+
+    return pdf_ocr_ollama.SCHEMA["properties"]["blocks"]["items"]["properties"]["type"]["enum"]

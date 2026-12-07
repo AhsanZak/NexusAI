@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pymupdf
+
 from app.core.config import Settings
 from app.documents import pdf_ocr_ollama
 from app.documents.pdf_structure import normalize_pp, normalize_vl, open_pdf
@@ -150,7 +152,9 @@ def _render_one(data: bytes, number: int, dpi: int) -> tuple[bytes, int, int, fl
     document = open_pdf(data)
     try:
         page = document[number - 1]
-        pixmap = page.get_pixmap(dpi=dpi)
+        longest = max(page.rect.width, page.rect.height)
+        zoom = min(dpi / 72, pdf_ocr_ollama.MAX_SIDE_PX / longest)
+        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom))
         return pixmap.tobytes("png"), pixmap.width, pixmap.height, pixmap.width / page.rect.width
     finally:
         document.close()

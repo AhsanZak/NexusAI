@@ -11,15 +11,20 @@ import httpx
 ENGINE = "ollama-vl"
 _SCALE = 1000
 _OUTPUT_LIMIT = 8192
+# A page image has to stay a size the model can read. A poster-sized scan rendered at the usual
+# resolution is a 38 MB picture, and the server answered it with nothing at all.
+MAX_SIDE_PX = 3072
 
 PROMPT = (
     "You are an OCR engine. Transcribe every piece of text on this scanned page exactly as it "
     "is written, in its own language and script. Do not translate, summarise, correct, explain "
     "or add anything. Keep the natural reading order, including right-to-left languages. "
-    "Return one block per heading, paragraph, table, caption, footnote, formula, header, footer "
-    "or page number, and one block with empty text for every picture. A table is an HTML "
-    "<table> with <tr>, <th> and <td>. Give each block a box [x0, y0, x1, y1] on a 0 to 1000 "
-    "scale of the page image, from the top left. A page without text has no blocks."
+    "Return one block per heading, paragraph, table, caption, footnote or formula, and one "
+    "block with empty text for every picture. Text in the margins, in a header or footer, a page "
+    "number, a logo name or a title on a poster is text like any other, so return it too. A "
+    "table is an HTML <table> with <tr>, <th> and <td>. Give each block a box [x0, y0, x1, y1] "
+    "on a 0 to 1000 scale of the page image, from the top left. A page without text has no "
+    "blocks."
 )
 
 _TYPES = [
@@ -30,10 +35,9 @@ _TYPES = [
     "footnote",
     "formula",
     "image",
-    "header",
-    "footer",
-    "page_number",
 ]
+# Page furniture (headers, footers, page numbers) is left out of the searchable text. A model
+# that sees one page cannot tell that from a poster's title, so it is never allowed to use it.
 SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -62,9 +66,6 @@ _LABELS = {
     "footnote": "footnote",
     "formula": "display_formula",
     "image": "image",
-    "header": "header",
-    "footer": "footer",
-    "page_number": "number",
 }
 
 
@@ -74,6 +75,10 @@ class OllamaOcrUnavailable(Exception):
 
 class OllamaOcrPageError(Exception):
     """This page could not be read. Other pages may still be."""
+
+
+class _EmptyAnswer(OllamaOcrPageError):
+    """The server answered with no text at all."""
 
 
 async def read_page(
@@ -91,6 +96,21 @@ async def read_page(
         ],
     }
     url = f"{base_url.rstrip('/')}/api/chat"
+    try:
+        return await _ask(url, payload, base_url, model, timeout)
+    except _EmptyAnswer:
+        pass  # A server that was just busy with something large can answer nothing once.
+    try:
+        return await _ask(url, payload, base_url, model, timeout)
+    except _EmptyAnswer as exc:
+        raise OllamaOcrPageError(
+            "The vision model returned an empty answer twice for this page."
+        ) from exc
+
+
+async def _ask(
+    url: str, payload: dict[str, Any], base_url: str, model: str, timeout: float
+) -> list[dict[str, Any]]:
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(url, json=payload)
@@ -117,6 +137,8 @@ def _blocks(reply: Any) -> list[dict[str, Any]]:
             "The vision model ran out of output space before the page was finished."
         )
     content = (reply.get("message") or {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise _EmptyAnswer("The vision model returned an empty answer for this page.")
     try:
         loaded = json.loads(content)
         blocks = loaded["blocks"]
