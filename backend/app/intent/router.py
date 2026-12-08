@@ -21,10 +21,17 @@ _SYSTEM = (
     "access: asks which documents or data this person is allowed to use. "
     "summary: asks for a summary of those documents. "
     "translate: asks for the content of those documents in another language. "
+    "images: asks to see, list or describe the pictures, photos, diagrams or logos in a document. "
+    "Use it only when the question is about pictures, never for a word such as figure or chart "
+    "that means a number or a table. "
     "clarify: asks what the previous answer meant, such as explain that or what do you mean. "
     "follow_up: refers to an earlier turn, such as those, the first, or you named. "
     "lookup: asks for a fact that is in the documents. "
     "new_topic: a new question that does not ask for those documents. "
+    "remember: the person tells you to remember, note or keep something about themselves or how "
+    "they want to be answered, for later chats, such as remember that I prefer short answers. "
+    "Use it only for such an instruction. A question about what was said earlier in this chat "
+    "is follow_up, and a question about a document is never remember. "
     "Do not use follow_up or clarify when there are no earlier turns. "
     "A question about being allowed is access and needs_documents true. "
     "A question that is not about the documents is needs_documents false. "
@@ -50,11 +57,19 @@ async def resolve_intent(
         routed = None
     if routed is None:
         return keyword
+    if routed.name == "remember":
+        return routed
     if keyword.name == "access" and routed.name != "access":
         return keyword
     if keyword.name == "summary" and routed.name != "summary":
         return keyword
     if keyword.name == "translate" and routed.name != "translate":
+        return keyword
+    if keyword.name == "images" and routed.name != "images":
+        return keyword
+    if routed.name == "images" and keyword.name != "images":
+        # Pictures are shown only when the question names a picture word. The model's reading
+        # alone must not add pictures to a text question.
         return keyword
     if keyword.name == "follow_up" and routed.name == "clarify":
         return keyword
@@ -82,10 +97,12 @@ async def _route(
                         "access",
                         "summary",
                         "translate",
+                        "images",
                         "clarify",
                         "follow_up",
                         "lookup",
                         "new_topic",
+                        "remember",
                     ],
                 },
                 "needs_documents": {"type": "boolean"},

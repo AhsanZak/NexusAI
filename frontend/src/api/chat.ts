@@ -21,6 +21,15 @@ export interface AnswerStep {
   duration_ms: number | null;
 }
 
+export interface AnswerPicture {
+  page: number;
+  index: number;
+  width_px: number | null;
+  height_px: number | null;
+  description: string | null;
+  nearby: string | null;
+}
+
 export interface ChatTurn {
   id: string;
   role: string;
@@ -30,6 +39,7 @@ export interface ChatTurn {
   intent_label: string | null;
   created_at: string;
   steps: AnswerStep[];
+  images?: AnswerPicture[];
 }
 
 export interface ChatConversation {

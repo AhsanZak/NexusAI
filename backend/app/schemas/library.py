@@ -69,6 +69,17 @@ class LibraryExcerpt(BaseModel):
     content: str
 
 
+class LibraryPicture(BaseModel):
+    """A picture of a PDF shown with an answer. The image itself is fetched from the PDF."""
+
+    page: int
+    index: int
+    width_px: int | None = None
+    height_px: int | None = None
+    description: str | None = None
+    nearby: str | None = None
+
+
 class LibraryAskResponse(BaseModel):
     conversation_id: UUID
     document_id: UUID
@@ -80,6 +91,7 @@ class LibraryAskResponse(BaseModel):
     intent_label: str
     excerpts: list[LibraryExcerpt]
     steps: list[AnswerStep] = Field(default_factory=list)
+    images: list[LibraryPicture] = Field(default_factory=list)
 
 
 class ExcelKnowledge(BaseModel):

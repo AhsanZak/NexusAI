@@ -183,6 +183,7 @@ async def chat_history(
             intent_label=label_for(row.intent),
             created_at=row.created_at,
             steps=row.steps or [],
+            images=row.images or [],
         )
         for row in rows
     ]

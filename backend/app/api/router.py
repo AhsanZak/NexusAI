@@ -12,6 +12,7 @@ from app.api.debug import router as debug_router
 from app.api.health import router as health_router
 from app.api.knowledge import router as knowledge_router
 from app.api.library import router as library_router
+from app.api.memory import router as memory_router
 from app.api.olist import router as olist_router
 from app.api.permissions import router as permissions_router
 from app.api.worldbank import router as worldbank_router
@@ -30,3 +31,4 @@ api_router.include_router(worldbank_router)
 api_router.include_router(olist_router)
 api_router.include_router(knowledge_router)
 api_router.include_router(library_router)
+api_router.include_router(memory_router)

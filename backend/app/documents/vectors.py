@@ -11,8 +11,15 @@ _DIMENSIONS = 256
 EMBEDDING_KIND = "bge-m3"
 _PAGE_MARKER = re.compile(r"## Page (\d+)[ \t]*(?:\n|$)")
 _HEADING_LINE = re.compile(r"#{3,6} (.+)")
+_PAGE_LABEL = re.compile(r"^\[Page (\d+)")
 _LABEL_ROOM = 60
 _HEADING_ROOM = 40
+
+
+def page_of(chunk: str) -> int | None:
+    """The page a chunk starts on, read from the `[Page N · section]` label chunking gave it."""
+    found = _PAGE_LABEL.match(chunk)
+    return int(found.group(1)) if found else None
 
 
 def chunk_text(text: str, size: int = 900, table_limit: int = 4000) -> list[str]:

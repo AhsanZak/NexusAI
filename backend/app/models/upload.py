@@ -3,11 +3,21 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, func
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import (
+    Computed,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base
+from app.models.vector import Vector
 
 
 class UploadedDocument(Base):
@@ -45,4 +55,11 @@ class DocumentChunk(Base):
     )
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text(), nullable=False)
-    embedding: Mapped[list[float]] = mapped_column(JSONB, nullable=False)
+    page: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(), nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    # Read from the vector itself, so it cannot disagree with it. The HNSW index of each
+    # dimension is a partial index on this value.
+    embedding_dims: Mapped[int | None] = mapped_column(
+        Integer, Computed("vector_dims(embedding)", persisted=True)
+    )

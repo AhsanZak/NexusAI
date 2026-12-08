@@ -381,6 +381,18 @@ export async function uploadLibraryFile(file: File, space?: string): Promise<Lib
   return (await response.json()) as LibraryDocument;
 }
 
+/** One picture of a PDF as an object URL. The caller releases it with URL.revokeObjectURL. */
+export async function loadPdfPicture(documentId: string, page: number, index: number): Promise<string> {
+  const response = await fetch(
+    `${apiBase}/api/v1/library/${documentId}/pdf/pages/${page}/images/${index}`,
+    { headers: authHeaders() },
+  );
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "The picture could not be loaded"));
+  }
+  return URL.createObjectURL(await response.blob());
+}
+
 export async function askLibrary(
   documentId: string,
   prompt: string,

@@ -9,6 +9,7 @@ from app.authz.demo import DOCUMENTS, USERS
 from app.intent import UserIntent, apply_intent, classify_intent
 from app.services.authorization import AccessDecision, collect_decisions
 from app.services.chat_context import append_prior
+from app.services.memory import with_memory
 
 Complete = Callable[..., Awaitable[object]]
 
@@ -81,6 +82,7 @@ async def ask_subject(
     *,
     prior: list[dict[str, str]] | None = None,
     intent: UserIntent | None = None,
+    memory: str = "",
 ) -> AssistantAnswer:
     """Ask as the OpenFGA subject for the signed-in account."""
     chosen = intent or classify_intent(question, prior)
@@ -96,6 +98,7 @@ async def ask_subject(
         call_model,
         prior,
         chosen,
+        memory,
     )
 
 
@@ -135,11 +138,15 @@ async def _finish(
     call_model: Complete,
     prior: list[dict[str, str]] | None,
     intent: UserIntent,
+    memory: str = "",
 ) -> AssistantAnswer:
     chosen = intent
-    messages = apply_intent(
-        messages_for(decisions, question, prior, needs_documents=chosen.needs_documents),
-        chosen,
+    messages = with_memory(
+        apply_intent(
+            messages_for(decisions, question, prior, needs_documents=chosen.needs_documents),
+            chosen,
+        ),
+        memory,
     )
     try:
         trace = await call_model(messages, source="assistant")

@@ -304,7 +304,7 @@ export function DocumentChatPage() {
               }
             />
             <Space className="chat-panel" direction="vertical" size="middle">
-              <ChatHistory messages={history} />
+              <ChatHistory messages={history} documentId={selected.id} />
               {asking ? <LiveSteps question={pending} steps={liveSteps} /> : null}
               <div className="composer">
                 <Input.TextArea

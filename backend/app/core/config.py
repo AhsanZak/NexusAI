@@ -48,7 +48,19 @@ class Settings(BaseSettings):
     ollama_translation_model: str = "gemma4:31b"
     ollama_embed_model: str = "bge-m3:latest"
     openai_model: str = "gpt-4o-mini"
+    # Pictures in a PDF are described by this vision model, only when a question asks for them.
+    # Empty shows the pictures without a description. The chat model is used so the GPU does not
+    # have to swap models for it.
+    ollama_image_model: str = "qwen3.8:27b"
+    pdf_pictures_per_answer: int = Field(default=6, ge=1)
     max_upload_mb: int = Field(default=200, ge=1)
+    # Each person's memory is two short lists of notes. The limits keep the memory small enough
+    # to be read at the start of every chat. A full list is never trimmed by the platform: a new
+    # note is refused until an old one is merged or removed.
+    memory_profile_chars: int = Field(default=1375, ge=200)
+    memory_notes_chars: int = Field(default=2200, ge=200)
+    # A review of a person's recent chats runs after this many of their messages.
+    memory_review_interval: int = Field(default=10, ge=1)
     pdf_ocr_engine: str = "paddleocr-vl"
     pdf_ocr_ollama_model: str = "qwen3.8:27b"
     pdf_ocr_ollama_fallback_model: str = "qwen3-vl:32b-instruct"

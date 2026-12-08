@@ -15,8 +15,10 @@ from app.repositories.chat import add_exchange
 from app.schemas.assistant import AssistantAskRequest, AssistantAskResponse, AssistantUserResponse
 from app.schemas.authz import AccessDecisionResponse
 from app.services.access import member_can_use
-from app.services.assistant import ask_subject
+from app.services.assistant import AssistantAnswer, ask_subject
 from app.services.chat_memory import exchange_vectors
+from app.services.memory import memory_for_chat
+from app.services.memory_review import remember, schedule_review
 
 router = APIRouter(prefix="/assistant", tags=["assistant"])
 
@@ -53,20 +55,35 @@ async def assistant_ask(
             body.prompt,
         )
         intent = await resolve_intent(body.prompt, prior)
+        memory = await memory_for_chat(user.id, conversation_id)
 
         async def call_model(messages: list[dict[str, str]], *, source: str) -> object:
             return await complete(messages, source=source, settings=chat_settings)
 
-        result = await ask_subject(
-            member_subject(user.id),
-            user.display_name,
-            user.role,
-            body.prompt,
-            client,
-            call_model,
-            prior=prior,
-            intent=intent,
-        )
+        if intent.name == "remember":
+            saved = await remember(user.id, body.prompt, prior, chat_settings)
+            result = AssistantAnswer(
+                user_id=member_subject(user.id),
+                display_name=user.display_name,
+                role=user.role,
+                status="success",
+                answer=saved.reply,
+                error_message=None,
+                decisions=[],
+                intent=intent,
+            )
+        else:
+            result = await ask_subject(
+                member_subject(user.id),
+                user.display_name,
+                user.role,
+                body.prompt,
+                client,
+                call_model,
+                prior=prior,
+                intent=intent,
+                memory=memory,
+            )
     except ConversationNotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -90,6 +107,7 @@ async def assistant_ask(
         result.intent.name,
         vectors=vectors,
     )
+    schedule_review(user.id, chat_settings)
     return AssistantAskResponse(
         conversation_id=conversation_id,
         intent=result.intent.name,

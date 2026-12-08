@@ -2,6 +2,7 @@ import {
   ApartmentOutlined,
   BarChartOutlined,
   BugOutlined,
+  BulbOutlined,
   DashboardOutlined,
   FileSearchOutlined,
   MenuOutlined,
@@ -28,6 +29,7 @@ import { DocumentChatPage } from "../pages/DocumentChatPage";
 import { ExcelKnowledgePage } from "../pages/ExcelKnowledgePage";
 import { DocumentsPage } from "../pages/DocumentsPage";
 import { MemberHomePage } from "../pages/MemberHomePage";
+import { MemoryPage } from "../pages/MemoryPage";
 import { OverviewPage } from "../pages/OverviewPage";
 import { PlaceholderPage } from "../pages/PlaceholderPage";
 import { useNarrow } from "../ui/useNarrow";
@@ -119,6 +121,7 @@ export function AppShell() {
           <Routes>
             <Route path="/" element={admin ? <OverviewPage /> : <MemberHomePage />} />
             <Route path="/documents" element={<DocumentsPage />} />
+            <Route path="/memory" element={<MemoryPage />} />
             <Route path="/knowledge" element={<KnowledgeDashboard />} />
             <Route path="/knowledge/:space/workbook/:documentId" element={<ExcelKnowledgePage />} />
             <Route path="/knowledge/:space" element={<DocumentChatPage />} />
@@ -200,6 +203,7 @@ function navItems(admin: boolean, canModel: boolean, canAnalysis: boolean) {
         { key: "/", icon: <DashboardOutlined />, label: link("/", "Overview") },
         { key: "/knowledge", icon: <ReadOutlined />, label: link("/knowledge", "Knowledge") },
         { key: "/documents", icon: <FileSearchOutlined />, label: link("/documents", "Documents") },
+        { key: "/memory", icon: <BulbOutlined />, label: link("/memory", "My memory") },
         { key: "/assistant", icon: <RobotOutlined />, label: link("/assistant", "Assistant") },
         { key: "/analytics", icon: <BarChartOutlined />, label: link("/analytics", "Analysis") },
         { key: "/agents", icon: <ApartmentOutlined />, label: link("/agents", "Agents") },
@@ -210,6 +214,7 @@ function navItems(admin: boolean, canModel: boolean, canAnalysis: boolean) {
         { key: "/", icon: <UserOutlined />, label: link("/", "My page") },
         { key: "/knowledge", icon: <ReadOutlined />, label: link("/knowledge", "Knowledge") },
         { key: "/documents", icon: <FileSearchOutlined />, label: link("/documents", "Documents") },
+        { key: "/memory", icon: <BulbOutlined />, label: link("/memory", "My memory") },
       ];
   if (!admin && canModel) {
     items.push({ key: "/assistant", icon: <RobotOutlined />, label: link("/assistant", "Assistant") });

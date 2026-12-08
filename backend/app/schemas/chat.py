@@ -1,6 +1,7 @@
 """Model choices and one person's chat history."""
 
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -42,6 +43,7 @@ class ChatTurn(BaseModel):
     intent_label: str | None
     created_at: datetime
     steps: list[AnswerStep] = Field(default_factory=list)
+    images: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ConversationSummary(BaseModel):

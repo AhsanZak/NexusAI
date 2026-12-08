@@ -3,10 +3,11 @@ import { Avatar, Space, Tag, Typography } from "antd";
 import { useEffect, useRef } from "react";
 
 import type { ChatTurn } from "../api/chat";
+import { AnswerPictures } from "./AnswerPictures";
 import { AnswerSteps } from "./AnswerSteps";
 import { AnswerText } from "./AnswerText";
 
-export function ChatHistory({ messages }: { messages: ChatTurn[] }) {
+export function ChatHistory({ messages, documentId }: { messages: ChatTurn[]; documentId?: string }) {
   const listRef = useRef<HTMLDivElement>(null);
   const latestId = messages.length > 0 ? messages[messages.length - 1].id : null;
 
@@ -49,6 +50,9 @@ export function ChatHistory({ messages }: { messages: ChatTurn[] }) {
             </Space>
             <div style={{ marginTop: 6, paddingInlineStart: 32 }}>
               <AnswerText text={message.content} />
+              {assistant && documentId ? (
+                <AnswerPictures documentId={documentId} pictures={message.images ?? []} />
+              ) : null}
               {assistant ? <AnswerSteps steps={message.steps ?? []} /> : null}
             </div>
           </div>

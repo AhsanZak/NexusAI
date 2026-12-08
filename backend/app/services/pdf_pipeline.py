@@ -198,6 +198,7 @@ async def _reindex(
                 (index, piece, vector)
                 for index, (piece, vector) in enumerate(zip(pieces, vectors, strict=True))
             ],
+            settings.ollama_embed_model,
         )
         structure["index"] = {
             "status": "ready",

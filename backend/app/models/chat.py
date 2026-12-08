@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base
+from app.models.vector import Vector
 
 
 class ChatPreference(Base):
@@ -41,6 +42,9 @@ class ChatConversation(Base):
     title: Mapped[str] = mapped_column(String(80), nullable=False)
     space: Mapped[str | None] = mapped_column(String(20), nullable=True)
     intent: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # The person's memory as it was when this chat began. It does not change while the chat is
+    # open. Empty text means they had no memory then. NULL means it has not been taken yet.
+    memory_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -69,6 +73,8 @@ class ChatMessage(Base):
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     intent: Mapped[str | None] = mapped_column(String(40), nullable=True)
     content: Mapped[str] = mapped_column(Text(), nullable=False)
-    embedding: Mapped[list[float] | None] = mapped_column(JSONB, nullable=True)
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(), nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(80), nullable=True)
     steps: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
+    images: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

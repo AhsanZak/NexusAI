@@ -343,13 +343,14 @@ def _response(steps: list[dict[str, Any]], status: str = "success") -> LibraryAs
     )
 
 
-def _prepared() -> library_api._PreparedAsk:
+def _prepared(memory: str = "") -> library_api._PreparedAsk:
     return library_api._PreparedAsk(
         "Smart Ollama",
         SimpleNamespace(),
         uuid.uuid4(),
         [],
         SimpleNamespace(name="analytics", label="Structured analytics"),
+        memory,
     )
 
 
@@ -359,11 +360,15 @@ def _lines(reply) -> list[dict[str, Any]]:
 
 def test_the_stream_reports_each_step_then_the_saved_answer(api, monkeypatch) -> None:
     saved: list[Any] = []
+    received: list[str] = []
 
     async def prepare(user, document_id, body):
-        return _prepared()
+        return _prepared("USER PROFILE\nPrefers tables")
 
-    async def ask(user, document_id, prompt, settings, prior, conversation_id, intent, trail):
+    async def ask(
+        user, document_id, prompt, settings, prior, conversation_id, intent, trail, memory=""
+    ):
+        received.append(memory)
         trail.add("Workbook opened", "3 of 3 worksheets read.")
         await asyncio.to_thread(
             trail.from_thread,
@@ -403,13 +408,14 @@ def test_the_stream_reports_each_step_then_the_saved_answer(api, monkeypatch) ->
         "Result checked",
     ]
     assert saved == [["Workbook opened", "SQL query ran", "Result checked"]]
+    assert received == ["USER PROFILE\nPrefers tables"]
 
 
 def test_a_failure_during_the_stream_is_sent_as_an_error_event(api, monkeypatch) -> None:
     async def prepare(user, document_id, body):
         return _prepared()
 
-    async def ask(*args):
+    async def ask(*args, **kwargs):
         raise library.DocumentAccessError("orders.xlsx")
 
     monkeypatch.setattr(library_api, "_prepare_ask", prepare)
@@ -452,6 +458,7 @@ def test_the_saved_steps_come_back_with_the_chat_history(api, monkeypatch) -> No
             intent="analytics",
             created_at=datetime.now(UTC),
             steps=saved,
+            images=None,
             document_id=None,
         )
 

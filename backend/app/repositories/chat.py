@@ -105,6 +105,7 @@ async def add_exchange(
     intent: str | None = None,
     vectors: tuple[list[float] | None, list[float] | None] | None = None,
     steps: list[dict[str, Any]] | None = None,
+    images: list[dict[str, Any]] | None = None,
 ) -> None:
     """Save the question and the answer. The vectors are the memory used to match later turns."""
     question_vector, answer_vector = vectors or (None, None)
@@ -134,6 +135,7 @@ async def add_exchange(
                 content=answer,
                 embedding=answer_vector,
                 steps=steps or None,
+                images=images or None,
             )
         )
         if conversation is not None:

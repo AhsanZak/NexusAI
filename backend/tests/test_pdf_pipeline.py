@@ -428,6 +428,7 @@ class _Store:
         self.document = document
         self.chunks: list[tuple[int, str, list[float]]] = []
         self.extractor = ""
+        self.model = ""
         self.profiles: list[str] = []
 
 
@@ -446,8 +447,11 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Store:
     async def update_text(_id: uuid.UUID, text: str, extractor: str) -> None:
         document.extracted_text, state.extractor = text, extractor
 
-    async def replace(_id: uuid.UUID, _kind: str, rows: list[tuple[int, str, list[float]]]) -> None:
+    async def replace(
+        _id: uuid.UUID, _kind: str, rows: list[tuple[int, str, list[float]]], model: str
+    ) -> None:
         state.chunks = rows
+        state.model = model
 
     async def get(_id: uuid.UUID) -> SimpleNamespace:
         return document
@@ -502,6 +506,7 @@ def test_the_job_reads_every_scanned_page_then_rebuilds_the_text_and_index(
     assert "page 1 text" in store.document.extracted_text
     assert store.extractor == "pymupdf+pp-ocr"
     assert store.chunks and store.chunks[0][1].startswith("[Page 1]")
+    assert store.model == get_settings().ollama_embed_model
     assert saved["index"] == {
         "status": "ready",
         "chunks": len(store.chunks),

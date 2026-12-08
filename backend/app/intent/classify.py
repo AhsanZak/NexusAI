@@ -8,6 +8,31 @@ _TOKEN = re.compile(r"[^a-z0-9]+")
 
 _ACCESS = ("allowed", "permission", "can i use", "am i allowed", "which documents")
 _TRANSLATE = ("translate", "translated", "translation", "translations")
+# Nouns that name a picture. "figure" is left out because it also means a number, and "chart"
+# because a chart may be a table of numbers; the router reads those. Arabic is matched on whole
+# words, because the Latin-only tokens above drop it. "رسوم" (fees) is deliberately not here.
+_IMAGES = (
+    "image",
+    "images",
+    "picture",
+    "pictures",
+    "photo",
+    "photos",
+    "photograph",
+    "photographs",
+    "diagram",
+    "diagrams",
+    "illustration",
+    "illustrations",
+    "screenshot",
+    "screenshots",
+    "logo",
+    "logos",
+)
+_IMAGES_ARABIC = frozenset(
+    {"صورة", "الصورة", "صور", "الصور", "بالصور", "والصور", "للصور", "شعار", "الشعار", "الشعارات"}
+)
+_WORD = re.compile(r"\w+")
 _SUMMARY = ("summarize", "summary", "tl dr", "overview", "in brief")
 _CLARIFY = ("what do you mean", "explain that", "clarify", "why did you", "say that again")
 _FOLLOW = (
@@ -70,6 +95,14 @@ _INTENTS: dict[str, UserIntent] = {
         "when you know that, and add the document's own spelling in brackets.",
         True,
     ),
+    "images": UserIntent(
+        "images",
+        "Pictures",
+        "The user is asking about the pictures in the document. Each picture is described below "
+        "with its page number and is shown to the user. Say which page each one is on, use only "
+        "those descriptions, and say plainly when the document has no picture that fits.",
+        True,
+    ),
     "clarify": UserIntent(
         "clarify",
         "Clarification",
@@ -108,6 +141,14 @@ _INTENTS: dict[str, UserIntent] = {
         "The user is asking a new question in this chat.",
         False,
     ),
+    # Chosen only by the router, never by a keyword. The reply is written from what the memory
+    # accepted, so this instruction is not used to compose it.
+    "remember": UserIntent(
+        "remember",
+        "Memory",
+        "The user asked to remember something for later chats.",
+        False,
+    ),
 }
 
 _DIRECT = (
@@ -116,14 +157,27 @@ _DIRECT = (
 )
 
 
-def classify_intent(prompt: str, prior: list[dict[str, str]] | None) -> UserIntent:
-    """Name the intent of this question. Earlier turns come from this chat only."""
+def asks_for_pictures(prompt: str) -> bool:
+    """True when the question names a picture, in English or Arabic."""
+    words = _WORD.findall(prompt.lower())
+    return any(word in _IMAGES or word in _IMAGES_ARABIC for word in words)
+
+
+def classify_intent(
+    prompt: str, prior: list[dict[str, str]] | None, *, pictures: bool = True
+) -> UserIntent:
+    """Name the intent of this question. Earlier turns come from this chat only.
+
+    `pictures` is False for a file that has no pictures to read, so a word such as "image" in a
+    question about a spreadsheet column keeps its old reading."""
     text = _TOKEN.sub(" ", prompt.lower()).strip()
     has_prior = bool(prior)
     if _has(text, _ACCESS):
         return _INTENTS["access"]
     if _has(text, _TRANSLATE):
         return _INTENTS["translate"]
+    if pictures and asks_for_pictures(prompt):
+        return _INTENTS["images"]
     if _has(text, _SUMMARY):
         return _INTENTS["summary"]
     if has_prior and _has(text, _CLARIFY):
@@ -149,7 +203,7 @@ def intent_by_name(name: str | None, *, needs_documents: bool | None = None) -> 
 # These intents are defined as being about the documents. A router that names one of them and
 # still says "no documents needed" contradicts itself, and the answer would then come from the
 # model's memory instead of the file the user chose.
-_ABOUT_DOCUMENTS = {"access", "summary", "lookup", "translate"}
+_ABOUT_DOCUMENTS = {"access", "summary", "lookup", "translate", "images"}
 
 
 def parse_router_result(payload: str) -> tuple[str, bool] | None:

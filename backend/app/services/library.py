@@ -17,6 +17,7 @@ from app.ai.gateway import LLMCallError, complete
 from app.authz.client import OpenFGAClient
 from app.authz.demo import DOCUMENT_RELATIONS, InvalidGrant, member_subject
 from app.core.config import Settings, get_settings
+from app.documents import pdf_images
 from app.documents.excel_book import read_workbook, select_excel_chunks
 from app.documents.excel_chat import (
     MEMORY_TURNS,
@@ -26,7 +27,13 @@ from app.documents.excel_chat import (
 )
 from app.documents.extract import ExtractedDocument, extract_upload
 from app.documents.ollama_embed import EmbeddingError, embed_texts
-from app.documents.pdf_store import STRUCTURE, read_sidecar, upload_dir, write_sidecar
+from app.documents.pdf_store import (
+    STRUCTURE,
+    read_sidecar,
+    read_upload,
+    upload_dir,
+    write_sidecar,
+)
 from app.documents.translate import (
     LANGUAGES,
     TranslationError,
@@ -34,8 +41,9 @@ from app.documents.translate import (
     chat_language,
     translate_passages,
 )
-from app.documents.vectors import EMBEDDING_KIND, chunk_text, rank_by_vector, rank_chunks
+from app.documents.vectors import EMBEDDING_KIND, chunk_text, rank_chunks, term_vector
 from app.intent import UserIntent, apply_intent, classify_intent
+from app.intent.classify import intent_by_name
 from app.knowledge import infer_space, require_file
 from app.models.access_grant import AccessGrant
 from app.models.upload import DocumentChunk, UploadedDocument
@@ -50,6 +58,7 @@ from app.repositories.uploads import (
     insert_document,
     list_documents,
     replace_chunks,
+    search_chunks,
 )
 from app.repositories.users import get_by_id
 from app.schemas.library import (
@@ -58,12 +67,15 @@ from app.schemas.library import (
     LibraryAskResponse,
     LibraryDocument,
     LibraryExcerpt,
+    LibraryPicture,
 )
 from app.services import pdf_enrichment, pdf_pipeline
 from app.services.access import create_permission, delete_permission, update_permission
 from app.services.answer_steps import StepLog
 from app.services.chat_context import append_prior
 from app.services.excel_notes import NoteSelection, select_notes
+from app.services.memory import with_memory
+from app.services.memory_review import remember
 
 log = structlog.get_logger(__name__)
 
@@ -75,6 +87,8 @@ ANALYTICS_INTENT = UserIntent(
 )
 
 _FULL_TEXT_CHARS = 12000
+# Pictures taken from one page when the pages come from the closest passages, not from the user.
+_PICTURES_PER_PAGE = 2
 _IMAGE_BYTES = 8 * 1024 * 1024
 _EMBEDDING = EMBEDDING_KIND
 _IMAGE_TYPES = {
@@ -156,6 +170,7 @@ async def save_upload(
                 (index, content, vector)
                 for index, (content, vector) in enumerate(zip(pieces, vectors, strict=True))
             ],
+            settings.ollama_embed_model,
         )
         if _is_excel(safe_name):
             _write_excel_report(
@@ -653,11 +668,20 @@ async def ask_document(
     conversation_id: uuid.UUID | None = None,
     intent: UserIntent | None = None,
     trail: StepLog | None = None,
+    memory: str = "",
 ) -> LibraryAskResponse:
     # A question is answered first: background enrichment waits for the GPU until it is done.
     async with pdf_enrichment.chat_in_progress():
         return await _answer_document(
-            user, document_id, question, chat_settings, prior, conversation_id, intent, trail
+            user,
+            document_id,
+            question,
+            chat_settings,
+            prior,
+            conversation_id,
+            intent,
+            trail,
+            memory,
         )
 
 
@@ -670,6 +694,7 @@ async def _answer_document(
     conversation_id: uuid.UUID | None,
     intent: UserIntent | None,
     trail: StepLog | None,
+    memory: str = "",
 ) -> LibraryAskResponse:
     trail = trail or StepLog()
     await ensure_can_view(user, document_id)
@@ -678,7 +703,14 @@ async def _answer_document(
         raise DocumentNotFound(str(document_id))
     retrieval = get_settings()
     intent = intent or classify_intent(question, prior)
+    if intent.name == "images" and not _is_pdf(document.filename):
+        # Only a PDF has pictures to read. For any other file the question keeps the reading it
+        # had before there was a pictures intent.
+        older = classify_intent(question, prior, pictures=False)
+        intent = older if older.needs_documents else intent_by_name("lookup") or older
     chat = (chat_settings or retrieval).model_copy(update={"llm_timeout_seconds": 180})
+    if intent.name == "remember":
+        return await _remember_reply(user, document, question, prior, chat, conversation_id, trail)
     engine = (
         "PandasAI calculation over every row"
         if _is_excel(document.filename)
@@ -698,6 +730,7 @@ async def _answer_document(
             )
         if intent.needs_documents and intent.name not in _PROSE_INTENTS:
             return await _excel_answer(document, question, prior, chat, conversation_id, trail)
+    shown: list[LibraryPicture] = []
     if intent.needs_documents:
         stored = await _current_chunks(document, retrieval)
         excel = _is_excel(document.filename)
@@ -717,7 +750,9 @@ async def _answer_document(
         context = _profile_context(document, question)
         answer_language = chat_language(question, prior)
         context += f"\n\nWrite the answer in {LANGUAGES[answer_language]}."
-        if not excel:
+        if not excel and intent.name != "images":
+            # A pictures question is answered from the pictures. The passages only say where they
+            # are, so they are not worth a translation pass.
             excerpts_for_prompt = await _in_chat_language(
                 excerpts, answer_language, retrieval, trail
             )
@@ -725,6 +760,17 @@ async def _answer_document(
             excerpts_for_prompt = excerpts
         if _is_pdf(document.filename):
             context += await _pdf_context(document, question, retrieval, trail)
+        if intent.name == "images":
+            by_index = {chunk.chunk_index: chunk.content for chunk in stored}
+            shown, picture_context = await _picture_context(
+                document,
+                question,
+                [by_index[index] for index in ranked if index in by_index],
+                answer_language,
+                retrieval,
+                trail,
+            )
+            context += picture_context
         if excel:
             selection = await select_notes(document.id, question)
             if selection.used:
@@ -756,7 +802,9 @@ async def _answer_document(
             ],
             prior or [],
         )
-    messages = apply_intent(prepared, intent)
+    messages = with_memory(apply_intent(prepared, intent), memory)
+    if memory:
+        trail.add("Memory applied", "Notes saved about this person were added to the prompt.")
     started = time.monotonic()
     try:
         trace = await complete(messages, source="document-chat", settings=chat, temperature=0)
@@ -779,6 +827,35 @@ async def _answer_document(
         error_message=trace.error_message,
         excerpts=excerpts,
         steps=trail.steps,
+        images=shown,
+    )
+
+
+async def _remember_reply(
+    user: User,
+    document: UploadedDocument,
+    question: str,
+    prior: list[dict[str, str]] | None,
+    chat: Settings,
+    conversation_id: uuid.UUID | None,
+    trail: StepLog,
+) -> LibraryAskResponse:
+    """Save what the person asked to be remembered. No document is searched."""
+    saved = await remember(user.id, question, prior or [], chat)
+    kept = sum(1 for item in saved.results if item.ok)
+    trail.add(
+        "Memory updated" if kept else "Nothing was saved to memory",
+        f"{kept} of {len(saved.results)} requested changes were accepted.",
+        status="done" if kept else "failed",
+    )
+    return _excel_reply(
+        document,
+        conversation_id,
+        intent_by_name("remember") or ANALYTICS_INTENT,
+        "success",
+        saved.reply,
+        None,
+        trail.steps,
     )
 
 
@@ -818,6 +895,143 @@ async def _pdf_context(
     return ("\n\n" + "\n\n".join(parts)) if parts else ""
 
 
+async def _picture_context(
+    document: UploadedDocument,
+    question: str,
+    closest: list[str],
+    language: str,
+    settings: Settings,
+    trail: StepLog,
+) -> tuple[list[LibraryPicture], str]:
+    """Pick the pictures the question points to, crop and describe them, and say what happened.
+
+    This runs only for a question that asks about pictures. The pages are the ones the question
+    names, else the pages of the passages ranked closest to it (`closest`, best first, which are
+    the same page-labelled passages the text answer uses), else the whole PDF. Pictures are taken
+    page by page in that order, so the closest page comes first and no page fills every place."""
+    structure = read_sidecar(document.storage_name, STRUCTURE)
+    data = read_upload(document.storage_name)
+    if structure is None or data is None:
+        detail = "This PDF has no stored structure, so its pictures cannot be found."
+        trail.add("Pictures not available", detail, status="failed")
+        return [], f"\n\n{detail} Say that the pictures could not be read."
+    every = pdf_images.pictures(structure)
+    last_page = len(structure["pages"])
+    named, missing = pdf_images.pages_asked(question, last_page)
+    limit = settings.pdf_pictures_per_answer
+    if named:
+        pages, basis = named, "named in the question"
+        candidates = pdf_images.spread(every, pages, len(every))
+    else:
+        pages = pdf_images.pages_with_pictures(closest)
+        basis = "on the pages closest to the question" if pages else "spread over the whole PDF"
+        if not pages:
+            pages = sorted({p.page for p in every})
+        candidates = pdf_images.spread(every, pages, _PICTURES_PER_PAGE)
+    chosen = candidates[:limit]
+    where = ", ".join(str(n) for n in sorted({p.page for p in chosen}))
+    found = f"{len(chosen)} of {len(candidates)} pictures sent, from page {where or 'none'}"
+    found += f" ({basis}; {len(every)} in the PDF)."
+    if missing:
+        found += (
+            f" The PDF has {last_page} pages, so page {', '.join(map(str, missing))} is not in it."
+        )
+    trail.add("Pictures found", found, status="done" if chosen else "failed")
+    if not chosen:
+        return [], (
+            f"\n\nThe PDF has {len(every)} pictures that are more than decoration"
+            f"{' and none are on the pages asked about' if named else ''}. Say so plainly."
+        )
+    shown: list[LibraryPicture] = []
+    lines: list[str] = []
+    drawn_failures: list[str] = []
+    described = 0
+    stopped: str | None = None
+    started = time.monotonic()
+    model = settings.ollama_image_model.strip()
+    for picture in chosen:
+        try:
+            png = await asyncio.to_thread(pdf_images.render, data, picture)
+        except pdf_images.PictureError as exc:
+            drawn_failures.append(str(exc))
+            continue
+        description: str | None = None
+        if model and stopped is None:
+            try:
+                description = await pdf_images.describe(
+                    png,
+                    picture.nearby,
+                    LANGUAGES[language],
+                    base_url=settings.ollama_base_url,
+                    model=model,
+                    timeout=180,
+                )
+                described += 1
+            except pdf_images.PictureDescriptionError as exc:
+                stopped = str(exc)
+        shown.append(
+            LibraryPicture(
+                page=picture.page,
+                index=picture.index,
+                width_px=picture.width_px,
+                height_px=picture.height_px,
+                description=description,
+                nearby=picture.nearby,
+            )
+        )
+        size = f"{picture.width_px}x{picture.height_px} px, " if picture.width_px else ""
+        near = f"; printed near it: {picture.nearby}" if picture.nearby else ""
+        number = sum(1 for item in shown if item.page == picture.page)
+        lines.append(
+            f"- Page {picture.page}, picture {number} ({size}shown to the user{near}): "
+            f"{description or 'no description is available'}"
+        )
+    if drawn_failures:
+        trail.add("Some pictures could not be drawn", " ".join(drawn_failures), status="failed")
+    if not model:
+        trail.add(
+            "Pictures not described", "No vision model is set, so only the previews are shown."
+        )
+    elif stopped is not None:
+        trail.add(
+            "Picture descriptions failed",
+            f"{described} of {len(shown)} described. {stopped}",
+            status="failed",
+        )
+    else:
+        trail.add(
+            "Pictures described",
+            f"{described} of {len(shown)} described with {model} in "
+            f"{round(time.monotonic() - started)} s. Descriptions are model-written; "
+            "the picture itself is shown beside each.",
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+    if not shown:
+        return [], "\n\nThe pictures could not be drawn. Say so."
+    header = (
+        "Pictures of this PDF. Each description was written by a vision model from the picture "
+        "alone, and the user is shown the picture:"
+    )
+    return shown, "\n\n" + header + "\n" + "\n".join(lines)
+
+
+async def picture_png(document: UploadedDocument, page: int, index: int) -> bytes:
+    """The picture as a PNG cut from the stored PDF. Raises DocumentNotFound when it is not one."""
+    structure = read_sidecar(document.storage_name, STRUCTURE)
+    data = read_upload(document.storage_name)
+    found = next(
+        (
+            item
+            for item in (pdf_images.pictures(structure) if structure else [])
+            if item.page == page and item.index == index
+        ),
+        None,
+    )
+    if found is None or data is None:
+        raise DocumentNotFound(f"{document.filename} page {page} picture {index}")
+    return await asyncio.to_thread(pdf_images.render, data, found)
+
+
 def _messages(
     document: UploadedDocument,
     excerpts: list[LibraryExcerpt],
@@ -848,7 +1062,14 @@ def _messages(
 async def _current_chunks(document: UploadedDocument, settings: Settings) -> list[DocumentChunk]:
     stored = await chunks_for(document.id)
     fresh = chunk_text(document.extracted_text)
-    if document.embedding_kind == _EMBEDDING and [chunk.content for chunk in stored] == fresh:
+    made_by_this_model = all(
+        chunk.embedding_model == settings.ollama_embed_model for chunk in stored
+    )
+    if (
+        document.embedding_kind == _EMBEDDING
+        and made_by_this_model
+        and [chunk.content for chunk in stored] == fresh
+    ):
         return stored
     if not fresh:
         return stored
@@ -865,6 +1086,7 @@ async def _current_chunks(document: UploadedDocument, settings: Settings) -> lis
         document.id,
         _EMBEDDING,
         [(index, content, vector) for index, (content, vector) in paired],
+        settings.ollama_embed_model,
     )
     document.embedding_kind = _EMBEDDING
     return await chunks_for(document.id)
@@ -894,8 +1116,10 @@ async def _rank(
     stored: list[DocumentChunk],
     settings: Settings,
 ) -> list[int]:
-    rows = [(chunk.chunk_index, chunk.content, list(chunk.embedding)) for chunk in stored]
     if document.embedding_kind != _EMBEDDING:
+        # Older documents were indexed with a word-count vector made from the text itself, so
+        # it is made again from the text here and the stored vectors are not read.
+        rows = [(chunk.chunk_index, chunk.content, term_vector(chunk.content)) for chunk in stored]
         return rank_chunks(question, rows, limit=6)
     try:
         embedded = await embed_texts(
@@ -904,8 +1128,12 @@ async def _rank(
             model=settings.ollama_embed_model,
         )
     except EmbeddingError:
-        return [index for index, _content, _vector in rows][:6]
-    return rank_by_vector(embedded[0], rows, limit=6)
+        return [chunk.chunk_index for chunk in stored][:6]
+    hits = await search_chunks([document.id], embedded[0], settings.ollama_embed_model, limit=6)
+    positive = [hit.chunk_index for hit in hits if hit.score > 0]
+    if not hits:
+        return []
+    return positive or [hits[0].chunk_index]
 
 
 async def allowed_by_openfga(

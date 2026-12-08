@@ -8,7 +8,7 @@ from typing import Annotated, Literal, NoReturn
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from app.api.auth import current_user, require_super_admin
 from app.api.chat import ConversationNotFound, choice_settings, open_conversation
@@ -60,11 +60,14 @@ from app.services.library import (
     documents_for,
     max_upload_bytes,
     pdf_overview,
+    picture_png,
     process_pdf,
     save_upload,
     share_document,
     unshare_document,
 )
+from app.services.memory import memory_for_chat
+from app.services.memory_review import schedule_review
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(tags=["library"])
@@ -413,6 +416,7 @@ class _PreparedAsk:
     conversation_id: uuid.UUID
     prior: list[dict[str, str]]
     intent: UserIntent
+    memory: str = ""
 
 
 def _ask_failure(exc: Exception) -> HTTPException:
@@ -439,7 +443,8 @@ async def _prepare_ask(user: User, document_id: uuid.UUID, body: LibraryAskReque
         user, body.conversation_id, document_id, body.prompt
     )
     intent = await resolve_intent(body.prompt, prior)
-    return _PreparedAsk(model_name, chat_settings, conversation_id, prior, intent)
+    memory = await memory_for_chat(user.id, conversation_id)
+    return _PreparedAsk(model_name, chat_settings, conversation_id, prior, intent, memory)
 
 
 async def _save_exchange(
@@ -462,7 +467,9 @@ async def _save_exchange(
         result.intent,
         vectors=vectors,
         steps=[step.model_dump() for step in result.steps],
+        images=[picture.model_dump() for picture in result.images],
     )
+    schedule_review(user.id, prepared.settings)
 
 
 @router.post("/library/{document_id}/ask", response_model=LibraryAskResponse)
@@ -481,6 +488,7 @@ async def ask_library_document(
             prepared.prior,
             prepared.conversation_id,
             prepared.intent,
+            memory=prepared.memory,
         )
     except _ASK_ERRORS as exc:
         raise _ask_failure(exc) from exc
@@ -516,6 +524,7 @@ async def ask_library_document_stream(
                 prepared.conversation_id,
                 prepared.intent,
                 log,
+                memory=prepared.memory,
             )
             await _save_exchange(user, document_id, prepared, body, result)
             queue.put_nowait({"type": "done", "answer": result.model_dump(mode="json")})
@@ -560,6 +569,30 @@ async def pdf_structure(
         _fail(status.HTTP_404_NOT_FOUND, "This document has no PDF structure", DocumentNotFound(""))
     shown["can_edit"] = user.role == "super_admin" or user.id == document.owner_id
     return shown
+
+
+@router.get("/library/{document_id}/pdf/pages/{page}/images/{index}")
+async def pdf_picture(
+    document_id: uuid.UUID,
+    page: int,
+    index: int,
+    user: Annotated[User, Depends(current_user)],
+) -> Response:
+    """One picture of a PDF, cut from the stored file. It needs the same access as the chat."""
+    from app.documents.pdf_images import PictureError
+    from app.repositories.uploads import get_document
+
+    await _open_workbook(user, document_id)
+    document = await get_document(document_id)
+    if document is None:
+        _fail(status.HTTP_404_NOT_FOUND, "That document was not found", DocumentNotFound(""))
+    try:
+        png = await picture_png(document, page, index)
+    except DocumentNotFound as exc:
+        _fail(status.HTTP_404_NOT_FOUND, "That picture was not found", exc)
+    except PictureError as exc:
+        _fail(status.HTTP_500_INTERNAL_SERVER_ERROR, str(exc), exc)
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=600"})
 
 
 @router.post("/library/{document_id}/pdf/process", status_code=status.HTTP_202_ACCEPTED)

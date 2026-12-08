@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.core.database import SessionLocal
 from app.documents.excel_book import read_workbook
@@ -35,15 +35,15 @@ async def chunk_inventory(document_id: uuid.UUID) -> list[dict[str, Any]]:
             select(
                 DocumentChunk.chunk_index,
                 DocumentChunk.content,
-                func.jsonb_typeof(DocumentChunk.embedding),
+                DocumentChunk.embedding.is_not(None),
             )
             .where(DocumentChunk.document_id == document_id)
             .order_by(DocumentChunk.chunk_index)
         )
         rows = result.all()
     return [
-        {"chunk_index": index, "content": content, "embedded": kind == "array"}
-        for index, content, kind in rows
+        {"chunk_index": index, "content": content, "embedded": bool(embedded)}
+        for index, content, embedded in rows
     ]
 
 
