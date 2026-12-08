@@ -7,6 +7,7 @@ from dataclasses import dataclass
 _TOKEN = re.compile(r"[^a-z0-9]+")
 
 _ACCESS = ("allowed", "permission", "can i use", "am i allowed", "which documents")
+_TRANSLATE = ("translate", "translated", "translation", "translations")
 _SUMMARY = ("summarize", "summary", "tl dr", "overview", "in brief")
 _CLARIFY = ("what do you mean", "explain that", "clarify", "why did you", "say that again")
 _FOLLOW = (
@@ -58,6 +59,15 @@ _INTENTS: dict[str, UserIntent] = {
         "summary",
         "Summary",
         "The user wants a short summary of material this account may use.",
+        True,
+    ),
+    "translate": UserIntent(
+        "translate",
+        "Translation",
+        "The user wants the document's content in another language. Translate every line they "
+        "ask about and leave nothing out. Keep each name, number, date and time exactly as the "
+        "document gives it. Write a place, company or brand name the way its owner spells it "
+        "when you know that, and add the document's own spelling in brackets.",
         True,
     ),
     "clarify": UserIntent(
@@ -112,6 +122,8 @@ def classify_intent(prompt: str, prior: list[dict[str, str]] | None) -> UserInte
     has_prior = bool(prior)
     if _has(text, _ACCESS):
         return _INTENTS["access"]
+    if _has(text, _TRANSLATE):
+        return _INTENTS["translate"]
     if _has(text, _SUMMARY):
         return _INTENTS["summary"]
     if has_prior and _has(text, _CLARIFY):
@@ -137,7 +149,7 @@ def intent_by_name(name: str | None, *, needs_documents: bool | None = None) -> 
 # These intents are defined as being about the documents. A router that names one of them and
 # still says "no documents needed" contradicts itself, and the answer would then come from the
 # model's memory instead of the file the user chose.
-_ABOUT_DOCUMENTS = {"access", "summary", "lookup"}
+_ABOUT_DOCUMENTS = {"access", "summary", "lookup", "translate"}
 
 
 def parse_router_result(payload: str) -> tuple[str, bool] | None:

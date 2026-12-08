@@ -14,6 +14,7 @@ from app.documents.excel_book import ingest_excel, select_excel_chunks
 from app.documents.extract import extract_upload
 from app.models.upload import UploadedDocument
 from app.models.user import User
+from app.services import library
 from app.services.library import ask_document, can_view
 
 FIXTURE = Path(__file__).parent / "fixtures" / "complex_erp_rag_test_workbook.xlsx"
@@ -121,7 +122,8 @@ def test_excel_answers_stay_behind_the_document_grant() -> None:
     )
     assert can_view(owner, document, set()) is True
     assert can_view(member, document, set()) is False
-    source = inspect.getsource(ask_document)
+    assert "_answer_document" in inspect.getsource(ask_document)
+    source = inspect.getsource(library._answer_document)
     assert source.find("ensure_can_view") < source.find("_excel_answer")
 
 

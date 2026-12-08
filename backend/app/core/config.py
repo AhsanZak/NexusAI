@@ -42,10 +42,16 @@ class Settings(BaseSettings):
     local_ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = "qwen3.8:27b"
     ollama_intent_model: str = "qwen3:8b"
+    # Passages in another language are translated by this model before the chat model reads
+    # them, so a name is not guessed by the chat model. Empty turns the step off. gemma4 read a
+    # transliterated hotel name and an Arabic date correctly where translategemma did not.
+    ollama_translation_model: str = "gemma4:31b"
     ollama_embed_model: str = "bge-m3:latest"
     openai_model: str = "gpt-4o-mini"
+    max_upload_mb: int = Field(default=200, ge=1)
     pdf_ocr_engine: str = "paddleocr-vl"
-    pdf_ocr_ollama_model: str = "qwen3-vl:32b-instruct"
+    pdf_ocr_ollama_model: str = "qwen3.8:27b"
+    pdf_ocr_ollama_fallback_model: str = "qwen3-vl:32b-instruct"
     pdf_ocr_python: str = ""
     pdf_ocr_device: str = "cpu"
     pdf_ocr_dpi: int = 150

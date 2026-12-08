@@ -27,6 +27,13 @@ from app.documents.excel_chat import (
 from app.documents.extract import ExtractedDocument, extract_upload
 from app.documents.ollama_embed import EmbeddingError, embed_texts
 from app.documents.pdf_store import STRUCTURE, read_sidecar, upload_dir, write_sidecar
+from app.documents.translate import (
+    LANGUAGES,
+    TranslationError,
+    TranslationUnavailable,
+    chat_language,
+    translate_passages,
+)
 from app.documents.vectors import EMBEDDING_KIND, chunk_text, rank_by_vector, rank_chunks
 from app.intent import UserIntent, apply_intent, classify_intent
 from app.knowledge import infer_space, require_file
@@ -67,7 +74,6 @@ ANALYTICS_INTENT = UserIntent(
     True,
 )
 
-_MAX_BYTES = 20 * 1024 * 1024
 _FULL_TEXT_CHARS = 12000
 _IMAGE_BYTES = 8 * 1024 * 1024
 _EMBEDDING = EMBEDDING_KIND
@@ -107,7 +113,7 @@ def can_view(user: User, document: UploadedDocument, granted_user_ids: set[uuid.
 
 
 def max_upload_bytes() -> int:
-    return _MAX_BYTES
+    return get_settings().max_upload_mb * 1024 * 1024
 
 
 async def save_upload(
@@ -350,7 +356,7 @@ async def _excel_unready(document: UploadedDocument) -> str | None:
     return None
 
 
-_PROSE_INTENTS = {"summary", "access", "clarify"}
+_PROSE_INTENTS = {"summary", "access", "clarify", "translate"}
 _WORKBOOK_SECONDS = 600
 
 
@@ -592,6 +598,52 @@ async def ensure_can_view(user: User, document_id: uuid.UUID) -> None:
         raise DocumentAccessError(document.filename)
 
 
+async def _in_chat_language(
+    excerpts: list[LibraryExcerpt], target: str, settings: Settings, trail: StepLog
+) -> list[LibraryExcerpt]:
+    """The passages as the prompt gets them, translated into the language being chatted in.
+
+    Only the prompt changes. The excerpts the person sees and the stored text stay as extracted.
+    """
+    model = settings.ollama_translation_model.strip()
+    if not model or not excerpts:
+        return excerpts
+    try:
+        results = await translate_passages(
+            [item.content for item in excerpts],
+            target,
+            base_url=settings.ollama_base_url,
+            model=model,
+            timeout=180,
+        )
+    except (TranslationError, TranslationUnavailable) as exc:
+        trail.add(
+            "Translation failed",
+            f"{exc} The model was given the passages in their own language.",
+            status="failed",
+        )
+        return excerpts
+    changed = sum(result.translated for result in results)
+    tables = sum(result.tables for result in results)
+    if changed or tables:
+        sources = sorted(
+            {LANGUAGES.get(code, code) for result in results for code in result.source}
+        )
+        detail = (
+            f"{changed} of {sum(result.paragraphs for result in results)} paragraphs "
+            f"translated from {' and '.join(sources) or 'another language'} to "
+            f"{LANGUAGES[target]} with {model} in {sum(r.seconds for r in results):.0f} s. "
+            "The original text is unchanged."
+        )
+        if tables:
+            detail += f" {tables} table(s) were kept in their own language."
+        trail.add("Passages translated", detail)
+    return [
+        LibraryExcerpt(chunk_index=item.chunk_index, content=result.text)
+        for item, result in zip(excerpts, results, strict=True)
+    ]
+
+
 async def ask_document(
     user: User,
     document_id: uuid.UUID,
@@ -601,6 +653,23 @@ async def ask_document(
     conversation_id: uuid.UUID | None = None,
     intent: UserIntent | None = None,
     trail: StepLog | None = None,
+) -> LibraryAskResponse:
+    # A question is answered first: background enrichment waits for the GPU until it is done.
+    async with pdf_enrichment.chat_in_progress():
+        return await _answer_document(
+            user, document_id, question, chat_settings, prior, conversation_id, intent, trail
+        )
+
+
+async def _answer_document(
+    user: User,
+    document_id: uuid.UUID,
+    question: str,
+    chat_settings: Settings | None,
+    prior: list[dict[str, str]] | None,
+    conversation_id: uuid.UUID | None,
+    intent: UserIntent | None,
+    trail: StepLog | None,
 ) -> LibraryAskResponse:
     trail = trail or StepLog()
     await ensure_can_view(user, document_id)
@@ -646,6 +715,14 @@ async def ask_document(
             f"{len(excerpts)} of {len(stored)} stored passages sent to the model.",
         )
         context = _profile_context(document, question)
+        answer_language = chat_language(question, prior)
+        context += f"\n\nWrite the answer in {LANGUAGES[answer_language]}."
+        if not excel:
+            excerpts_for_prompt = await _in_chat_language(
+                excerpts, answer_language, retrieval, trail
+            )
+        else:
+            excerpts_for_prompt = excerpts
         if _is_pdf(document.filename):
             context += await _pdf_context(document, question, retrieval, trail)
         if excel:
@@ -656,7 +733,7 @@ async def ask_document(
         prepared = append_prior(
             _messages(
                 document,
-                excerpts,
+                excerpts_for_prompt,
                 question,
                 context,
             ),

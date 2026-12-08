@@ -20,6 +20,7 @@ _SYSTEM = (
     "including questions about this chat or the assistant. "
     "access: asks which documents or data this person is allowed to use. "
     "summary: asks for a summary of those documents. "
+    "translate: asks for the content of those documents in another language. "
     "clarify: asks what the previous answer meant, such as explain that or what do you mean. "
     "follow_up: refers to an earlier turn, such as those, the first, or you named. "
     "lookup: asks for a fact that is in the documents. "
@@ -53,6 +54,8 @@ async def resolve_intent(
         return keyword
     if keyword.name == "summary" and routed.name != "summary":
         return keyword
+    if keyword.name == "translate" and routed.name != "translate":
+        return keyword
     if keyword.name == "follow_up" and routed.name == "clarify":
         return keyword
     return routed
@@ -78,6 +81,7 @@ async def _route(
                     "enum": [
                         "access",
                         "summary",
+                        "translate",
                         "clarify",
                         "follow_up",
                         "lookup",

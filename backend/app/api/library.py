@@ -102,7 +102,12 @@ async def upload_library_document(
 ) -> LibraryDocument:
     data = await file.read()
     if len(data) > max_upload_bytes():
-        _fail(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "The file is over 20 MB", ValueError())
+        limit = max_upload_bytes() // (1024 * 1024)
+        _fail(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            f"The file is over {limit} MB",
+            ValueError(),
+        )
     try:
         document = await save_upload(
             user,

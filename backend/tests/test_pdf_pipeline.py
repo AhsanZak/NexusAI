@@ -916,6 +916,7 @@ class _Ollama:
         self.status = 200
         self.reply: dict[str, Any] = {}
         self.queue: list[dict[str, Any]] = []
+        self.statuses: list[int] = []
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -923,7 +924,7 @@ class _Ollama:
                 length = int(self.headers["Content-Length"])
                 outer.requests.append(json.loads(self.rfile.read(length)))
                 body = json.dumps(outer.queue.pop(0) if outer.queue else outer.reply).encode()
-                self.send_response(outer.status)
+                self.send_response(outer.statuses.pop(0) if outer.statuses else outer.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -951,11 +952,14 @@ def ollama() -> Any:
 
 def _vision_settings(fake: _Ollama, **changes: Any):
     return _ocr_settings(
-        pdf_ocr_engine="ollama-vl",
-        pdf_ocr_python="/nonexistent/python",
-        ollama_base_url=fake.url,
-        pdf_ocr_ollama_model="qwen3-vl:test",
-        **changes,
+        **{
+            "pdf_ocr_engine": "ollama-vl",
+            "pdf_ocr_python": "/nonexistent/python",
+            "ollama_base_url": fake.url,
+            "pdf_ocr_ollama_model": "qwen3-vl:test",
+            "pdf_ocr_ollama_fallback_model": "",
+            **changes,
+        }
     )
 
 
@@ -1159,3 +1163,156 @@ def ollama_schema_types() -> list[str]:
     from app.documents import pdf_ocr_ollama
 
     return pdf_ocr_ollama.SCHEMA["properties"]["blocks"]["items"]["properties"]["type"]["enum"]
+
+
+def test_a_refused_embedding_says_why_the_server_refused_it(ollama: _Ollama) -> None:
+    from app.documents.ollama_embed import EmbeddingError, embed_texts
+
+    ollama.status = 400
+    ollama.reply = {"error": "the model failed to load"}
+    with pytest.raises(EmbeddingError, match="HTTP 400: the model failed to load"):
+        asyncio.run(embed_texts(["a passage"], base_url=ollama.url, model="bge-m3"))
+    ollama.reply = {"detail": "not json shaped like an error"}
+    with pytest.raises(EmbeddingError) as raised:
+        asyncio.run(embed_texts(["a passage"], base_url=ollama.url, model="bge-m3"))
+    assert str(raised.value) == "Ollama embeddings returned HTTP 400"
+
+
+def test_a_failed_index_is_rebuilt_when_every_page_is_already_read(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.documents.ollama_embed import EmbeddingError
+
+    async def down(_texts: list[str], **_kwargs: Any) -> list[list[float]]:
+        raise EmbeddingError("embedding service is down")
+
+    async def up(texts: list[str], **_kwargs: Any) -> list[list[float]]:
+        return [[float(len(text)), 1.0] for text in texts]
+
+    monkeypatch.setattr(pdf_pipeline, "embed_texts", down)
+    _stored(store, _scanned(1))
+    _run_job(store, monkeypatch, _ocr_settings())
+    name = store.document.storage_name
+    failed = pdf_store.read_sidecar(name, pdf_store.STRUCTURE)
+    assert failed is not None and failed["index"]["status"] == "failed"
+    assert [page["status"] for page in failed["pages"]] == ["ready"]
+    assert store.chunks == []
+
+    async def no_ocr(*_args: Any) -> None:
+        raise AssertionError("every page is read, nothing should be read again")
+
+    monkeypatch.setattr(pdf_pipeline, "embed_texts", up)
+    monkeypatch.setattr(pdf_pipeline, "run_ocr", no_ocr)
+    _run_job_without_worker(store, _ocr_settings())
+    healed = pdf_store.read_sidecar(name, pdf_store.STRUCTURE)
+    assert healed is not None
+    assert healed["index"]["status"] == "ready" and healed["index"]["error"] is None
+    assert healed["index"]["chunks"] == healed["index"]["embedded"] == len(store.chunks) > 0
+    assert healed["ocr"]["status"] == failed["ocr"]["status"]
+
+
+def test_a_ready_index_is_not_rebuilt_when_nothing_is_pending(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    async def counting(texts: list[str], **_kwargs: Any) -> list[list[float]]:
+        calls.append(len(texts))
+        return [[1.0] for _ in texts]
+
+    _stored(store, _digital())
+    monkeypatch.setattr(pdf_pipeline, "embed_texts", counting)
+    _run_job_without_worker(store, _ocr_settings())
+    assert calls == [] and store.chunks == []
+
+
+def _run_job_without_worker(store: _Store, settings: Any) -> None:
+    asyncio.run(
+        pdf_pipeline.process_pages(
+            store.document.id,
+            store.document.storage_name,
+            settings,
+            lambda _doc, _data, text: store.profiles.append(text),
+        )
+    )
+
+
+_TEXT = json.dumps({"blocks": [{"type": "paragraph", "text": "读得到", "box": [0, 0, 500, 500]}]})
+_PICTURES = json.dumps({"blocks": [{"type": "image", "text": "", "box": [0, 0, 1000, 1000]}]})
+_TWO_MODELS = {"pdf_ocr_ollama_model": "first:m", "pdf_ocr_ollama_fallback_model": "second:m"}
+
+
+def _models_asked(fake: _Ollama) -> list[str]:
+    return [request["model"] for request in fake.requests]
+
+
+def test_a_page_the_first_model_answers_with_only_pictures_is_read_by_the_second(
+    ollama: _Ollama,
+) -> None:
+    # qwen3.8 answered a full page of Chinese with three empty picture blocks and no error.
+    ollama.queue = [_reply(_PICTURES), _reply(_TEXT)]
+    page = _read_with_vision(ollama, **_TWO_MODELS)[1]
+    assert page.error is None and page.blocks is not None
+    assert "读得到" in json.dumps(page.blocks, ensure_ascii=False)
+    assert _models_asked(ollama) == ["first:m", "second:m"]
+    assert page.note == "Read by second:m because first:m found no text on it."
+
+
+def test_a_page_the_first_model_cannot_answer_is_read_by_the_second(ollama: _Ollama) -> None:
+    ollama.queue = [_reply("this is not json"), _reply(_TEXT)]
+    page = _read_with_vision(ollama, **_TWO_MODELS)[1]
+    assert page.blocks is not None and _models_asked(ollama) == ["first:m", "second:m"]
+    assert (
+        page.note is not None and "first:m: The vision model did not return the page" in page.note
+    )
+
+
+def test_a_page_both_models_fail_names_both_failures(ollama: _Ollama) -> None:
+    ollama.queue = [_reply("not json"), _reply("still not json")]
+    page = _read_with_vision(ollama, **_TWO_MODELS)[1]
+    assert page.blocks is None
+    assert "first:m" in (page.error or "") and "second:m" in (page.error or "")
+
+
+def test_a_page_the_first_model_reads_is_not_asked_again(ollama: _Ollama) -> None:
+    ollama.queue = [_reply(_TEXT)]
+    page = _read_with_vision(ollama, **_TWO_MODELS)[1]
+    assert page.blocks is not None and page.note is None
+    assert _models_asked(ollama) == ["first:m"]
+
+
+def test_a_page_of_pictures_only_stays_pictures_when_the_second_model_agrees(
+    ollama: _Ollama,
+) -> None:
+    ollama.queue = [_reply(_PICTURES), _reply(_PICTURES)]
+    page = _read_with_vision(ollama, **_TWO_MODELS)[1]
+    assert page.error is None and page.note is None
+    assert page.blocks is not None and {block["type"] for block in page.blocks} == {"image"}
+    assert _models_asked(ollama) == ["first:m", "second:m"]
+
+
+def test_a_second_model_that_is_not_installed_does_not_lose_the_first_answer(
+    ollama: _Ollama,
+) -> None:
+    ollama.queue = [_reply(_PICTURES)]
+    ollama.statuses = [200, 404]
+    page = _read_with_vision(ollama, **_TWO_MODELS)[1]
+    assert page.error is None and page.blocks is not None
+    assert page.note is not None and "second:m could not be asked" in page.note
+
+
+def test_the_model_that_read_a_page_is_kept_with_the_page(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = "Read by second:m because first:m found no text on it."
+
+    async def fake(_data: bytes, pages: list[int], _settings: Any, on_page: Any) -> None:
+        block = {"type": "paragraph", "text": "page text", "bbox": [0, 0, 10, 10]}
+        for number in pages:
+            await on_page(OcrPage(number, [block], None, 1.0, note))
+
+    monkeypatch.setattr(pdf_pipeline, "run_ocr", fake)
+    _stored(store, _scanned(1))
+    _run_job_without_worker(store, _ocr_settings())
+    saved = pdf_store.read_sidecar(store.document.storage_name, pdf_store.STRUCTURE)
+    assert saved is not None and note in saved["pages"][0]["warnings"]

@@ -117,6 +117,11 @@ async def process_pages(
         return
     pages = pending_pages(structure)
     if not pages:
+        if structure["index"]["status"] == "failed":
+            # Every page is read but the embedding step failed. Without this a failed index
+            # could never be retried, because there is nothing left to OCR.
+            await _reindex(document_id, structure, settings, refresh_profile, data)
+            write_sidecar(storage_name, STRUCTURE, structure)
         return
     ocr = structure["ocr"]
     ocr.update(
@@ -135,6 +140,8 @@ async def process_pages(
             apply_ocr_page(
                 structure, result.number, result.blocks, settings.pdf_ocr_engine, result.seconds
             )
+            if result.note:
+                _page(structure, result.number)["warnings"].append(result.note)
             if not result.blocks:
                 _page(structure, result.number)["warnings"].append(
                     "OCR found no text on this scanned page."

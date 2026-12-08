@@ -422,7 +422,7 @@ def test_a_workbook_question_goes_to_pandasai(monkeypatch, name: str) -> None:
     assert seen == ["pandasai"] and result == "pandasai"
 
 
-@pytest.mark.parametrize("name", ["summary", "access", "clarify"])
+@pytest.mark.parametrize("name", ["summary", "access", "clarify", "translate"])
 def test_summaries_and_explanations_use_the_stored_passages(monkeypatch, name: str) -> None:
     seen, _ = _route(monkeypatch, name, True)
     assert seen == ["chunks"]

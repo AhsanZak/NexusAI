@@ -2,6 +2,7 @@
 
 import io
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from docx import Document
@@ -208,3 +209,61 @@ async def test_share_writes_the_chosen_relation_and_replaces_the_old_one(
     grants["rows"] = [current]
     await library.share_document(document_id, member_id, object(), "auditor")  # type: ignore[arg-type]
     assert updated["relation"] == "auditor"
+
+
+def _upload(size: int):
+    import asyncio
+
+    from fastapi import HTTPException, UploadFile
+
+    from app.api import library as api
+
+    saved: list[int] = []
+
+    async def save(_user, _name, _type, data, *_rest):
+        saved.append(len(data))
+        return SimpleNamespace(id=1)
+
+    async def run():
+        file = UploadFile(io.BytesIO(b"x" * size), filename="big.pdf")
+        return await api.upload_library_document(SimpleNamespace(), file, None)
+
+    return api, saved, save, run, HTTPException, asyncio
+
+
+def test_the_upload_limit_follows_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.config import get_settings
+
+    assert library.max_upload_bytes() == get_settings().max_upload_mb * 1024 * 1024
+    assert get_settings().max_upload_mb > 20
+    monkeypatch.setattr(
+        library, "get_settings", lambda: get_settings().model_copy(update={"max_upload_mb": 3})
+    )
+    assert library.max_upload_bytes() == 3 * 1024 * 1024
+
+
+def test_a_file_over_the_limit_is_refused_and_one_at_the_limit_is_taken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(
+        library, "get_settings", lambda: get_settings().model_copy(update={"max_upload_mb": 1})
+    )
+    api, saved, save, run, http_error, asyncio = _upload(1024 * 1024 + 1)
+    monkeypatch.setattr(api, "save_upload", save)
+    with pytest.raises(http_error) as refused:
+        asyncio.run(run())
+    assert refused.value.status_code == 413
+    assert "over 1 MB" in str(refused.value.detail) and saved == []
+
+    api, saved, save, run, _, asyncio = _upload(1024 * 1024)
+    monkeypatch.setattr(api, "save_upload", save)
+    monkeypatch.setattr(api, "get_openfga_client", lambda: None)
+
+    async def listed(_user):
+        return [SimpleNamespace(id=1)]
+
+    monkeypatch.setattr(api, "documents_for", listed)
+    asyncio.run(run())
+    assert saved == [1024 * 1024]

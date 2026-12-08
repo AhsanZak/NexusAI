@@ -43,6 +43,7 @@ class OcrPage:
     blocks: list[dict[str, Any]] | None
     error: str | None
     seconds: float
+    note: str | None = None
 
 
 PageHandler = Callable[[OcrPage], Awaitable[None]]
@@ -124,18 +125,14 @@ async def _run_ollama(
             png, width, height, scale = await asyncio.to_thread(
                 _render_one, data, number, settings.pdf_ocr_dpi
             )
-            blocks = await pdf_ocr_ollama.read_page(
-                png,
-                base_url=settings.ollama_base_url,
-                model=settings.pdf_ocr_ollama_model,
-                timeout=settings.pdf_ocr_page_timeout_seconds,
-            )
+            blocks, note = await _read_ollama_page(png, settings)
             raw = pdf_ocr_ollama.parsing_result(blocks, width, height)
             result = OcrPage(
                 number,
                 normalize_vl(raw, scale, pdf_ocr_ollama.ENGINE),
                 None,
                 round(time.monotonic() - started, 1),
+                note,
             )
         except pdf_ocr_ollama.OllamaOcrUnavailable as exc:
             raise OcrUnavailable(str(exc)) from exc
@@ -146,6 +143,53 @@ async def _run_ollama(
                 number, None, f"The OCR result could not be read ({type(exc).__name__}).", 0.0
             )
         await on_page(result)
+
+
+async def _read_ollama_page(
+    png: bytes, settings: Settings
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The page's blocks, and a note when the first model could not read it.
+
+    No single vision model reads every script: one answers a page of Chinese with three empty
+    picture blocks, another runs out of output on Arabic. A page the first model fails, or
+    answers with no text at all, is read by the second model, and the page says that it was.
+    """
+    first, second = settings.pdf_ocr_ollama_model, settings.pdf_ocr_ollama_fallback_model.strip()
+
+    def ask(model: str) -> Awaitable[list[dict[str, Any]]]:
+        return pdf_ocr_ollama.read_page(
+            png,
+            base_url=settings.ollama_base_url,
+            model=model,
+            timeout=settings.pdf_ocr_page_timeout_seconds,
+        )
+
+    blocks: list[dict[str, Any]] | None = None
+    failure: pdf_ocr_ollama.OllamaOcrPageError | None = None
+    try:
+        blocks = await ask(first)
+    except pdf_ocr_ollama.OllamaOcrPageError as exc:
+        failure = exc
+    if blocks is not None and _has_text(blocks):
+        return blocks, None
+    if not second or second == first:
+        if failure is not None:
+            raise failure
+        return blocks or [], None
+    problem = f"{first}: {failure}" if failure is not None else f"{first} found no text on it"
+    try:
+        retry = await ask(second)
+    except (pdf_ocr_ollama.OllamaOcrPageError, pdf_ocr_ollama.OllamaOcrUnavailable) as exc:
+        if blocks is None:
+            raise pdf_ocr_ollama.OllamaOcrPageError(f"{problem} | {second}: {exc}") from exc
+        return blocks, f"{second} could not be asked about this page: {exc}"
+    if _has_text(retry) or blocks is None:
+        return retry, f"Read by {second} because {problem}."
+    return blocks, None
+
+
+def _has_text(blocks: list[dict[str, Any]]) -> bool:
+    return any(str(block.get("text") or "").strip() for block in blocks)
 
 
 def _render_one(data: bytes, number: int, dpi: int) -> tuple[bytes, int, int, float]:

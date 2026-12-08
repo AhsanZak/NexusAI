@@ -117,3 +117,52 @@ def test_the_resolved_intent_for_a_contradictory_router_answer_needs_documents(
     )
     intent = asyncio.run(resolve_intent("Who designed the Countach V12?", None))
     assert intent.name == "lookup" and intent.needs_documents is True
+
+
+# --- translation -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "translate the content to englihsh and mention what is there in the pdf .",
+        "Can you translate page 1?",
+        "I need a translation of the invitation",
+    ],
+)
+def test_a_request_to_translate_is_a_translation(question: str) -> None:
+    intent = classify_intent(question, None)
+    assert intent.name == "translate" and intent.needs_documents is True
+    assert "brackets" in intent.instruction
+
+
+def test_a_router_that_calls_a_translation_chat_only_still_searches_the_document() -> None:
+    assert parse_router_result('{"intent":"translate","needs_documents":false}') == (
+        "translate",
+        True,
+    )
+
+
+def test_the_words_translate_beat_a_router_that_called_it_a_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import json
+
+    import httpx
+
+    from app.intent import resolve_intent
+    from app.intent import router as router_module
+
+    def answer(_request: httpx.Request) -> httpx.Response:
+        content = json.dumps({"intent": "lookup", "needs_documents": True})
+        return httpx.Response(200, json={"message": {"content": content}})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        router_module.httpx,
+        "AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(answer), **kw),
+    )
+    assert asyncio.run(resolve_intent("translate this to English", None)).name == "translate"
+    assert asyncio.run(resolve_intent("who designed it", None)).name == "lookup"

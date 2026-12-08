@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import re
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -30,6 +32,8 @@ CONTEXT_ITEMS = 6
 _NUMBER = re.compile(r"\d[\d,.]*\d|\d")
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
 _locks: dict[int, asyncio.Lock] = {}
+_CHAT_POLL_SECONDS = 0.5
+_chats_open = 0
 
 _CLASSIFY = (
     "You describe one document. Reply with a single JSON object and nothing else, with the keys "
@@ -361,7 +365,24 @@ async def _explain_table(state: dict[str, Any], table: dict[str, Any], settings:
     _step(state, "tables")
 
 
+@contextlib.asynccontextmanager
+async def chat_in_progress() -> AsyncIterator[None]:
+    """Mark a question as being answered. Enrichment waits instead of sharing the GPU with it."""
+    global _chats_open
+    _chats_open += 1
+    try:
+        yield
+    finally:
+        _chats_open -= 1
+
+
+async def _wait_for_chat() -> None:
+    while _chats_open:
+        await asyncio.sleep(_CHAT_POLL_SECONDS)
+
+
 async def _ask(system: str, body: str, settings: Settings) -> dict[str, Any]:
+    await _wait_for_chat()
     messages = [{"role": "system", "content": system}, {"role": "user", "content": body}]
     try:
         trace = await complete(messages, source="pdf-enrichment", settings=settings, temperature=0)
